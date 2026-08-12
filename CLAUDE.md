@@ -30,8 +30,9 @@ Vanilla JS/CSS/HTML workout routine manager with timer, drag-and-drop, and optio
 ## Architecture
 
 - **Routing**: Hash-based (`#home`, `#edit/{id}`, `#workout/{id}`). `_programmaticHashChanges` counter prevents race conditions with back button.
-- **State**: Runtime `STATE` object + `localStorage` for persistence. Key: `workoutTimerData`.
-- **Sync**: Debounced (500ms) save to server, flushed on `pagehide`/`visibilitychange` via `sendBeacon` (iOS-safe). Local data wins on conflict. Token stored in `syncToken` localStorage key. Known limitation: no multi-tab coordination — two tabs open to the same account is last-write-wins.
+- **State**: Runtime `STATE` object + `localStorage` for persistence. Key: `workoutTimerData`, which carries `updatedAt` (epoch ms of the last local mutation) alongside groups/archived/history.
+- **Progress reconciliation**: `workoutProgress_{id}` is a snapshot of a routine as it was when written; the routine can change afterwards. `reconcileProgress(group, saved)` normalizes it so every array is parallel to `group.exercises` and `exIndex`/`setIndex` are in range. Read progress through it (or `loadReconciledProgress`) — consuming a raw snapshot throws once a routine gains, loses, or resizes exercises.
+- **Sync**: Debounced (500ms) save to server, flushed on `pagehide`/`visibilitychange` via `sendBeacon` (iOS-safe). Conflicts resolve on `updatedAt`: a startup pull that finds the server older than local pushes local instead of overwriting (this is the offline-workout case). `syncLoad(true)` forces the server's copy and is only used by "Link This Device". Token stored in `syncToken` localStorage key, with a `wt_sync_token` JS cookie as fallback. Known limitation: no multi-tab coordination — two tabs open to the same account is last-write-wins.
 - **Audio**: Web Audio API oscillator chime (4-note Westminster). No audio files.
 - **Drag & drop**: Custom implementation for both exercise and group reordering. Desktop uses the HTML5 drag API; touch screens use a parallel `touchstart`/`touchmove`/`touchend` path (`enableTouchReorder`) grabbed by the drag handle. No auto-scroll while touch-dragging (lists are short).
 
@@ -44,7 +45,8 @@ Vanilla JS/CSS/HTML workout routine manager with timer, drag-and-drop, and optio
 - **localStorage keys are API** — changing key names (`workoutTimerData`, `workoutProgress_{id}`, `syncToken`, `syncName`, `workoutAudioMuted`) breaks existing users' data.
 - **`api.php` auth flow**: cookie → Bearer header → query param (for sendBeacon). All three paths must work.
 - **CSS variables define the theme** — all colors use custom properties at `:root`. Never use hardcoded color values.
-- **Backward compat**: `globalRest` on groups migrates to per-exercise `betweenRest`. Don't remove migration code.
+- **Backward compat**: `globalRest` on groups migrates to per-exercise `betweenRest`. Don't remove migration code. History entries written before `durationSec` existed only carry the formatted `duration` string — readers must handle both.
+- **Ids come from `uid()`** — not `Date.now().toString()`, which collides within a millisecond. Group ids are localStorage keys, hash-route segments, and history foreign keys.
 
 ## Deployment
 
