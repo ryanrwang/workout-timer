@@ -140,11 +140,19 @@ function clientIp() {
 // Run $fn against the counter store under an exclusive lock and persist the result.
 function rateWith(callable $fn) {
     global $RATE_FILE;
+    // Suppressed: this response is JSON, and a PHP warning printed ahead of it
+    // would corrupt the body on any host with display_errors on.
     $dir = dirname($RATE_FILE);
-    if (!is_dir($dir)) mkdir($dir, 0755, true);
+    if (!is_dir($dir)) @mkdir($dir, 0755, true);
 
-    $fp = fopen($RATE_FILE, 'c+');
-    if (!$fp) return $fn([]); // storage unavailable — fail open, never lock users out
+    // Storage unavailable — fail open rather than locking anyone out. The empty
+    // store needs to be a variable: $fn takes it by reference, and PHP raises a
+    // fatal Error if a literal is passed to a by-reference parameter.
+    $fp = @fopen($RATE_FILE, 'c+');
+    if (!$fp) {
+        $empty = [];
+        return $fn($empty);
+    }
     flock($fp, LOCK_EX);
     $raw = stream_get_contents($fp);
     $store = json_decode($raw === false ? '' : $raw, true);

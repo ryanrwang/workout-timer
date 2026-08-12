@@ -497,6 +497,17 @@ function isModalOpen() {
     return _modalStack.length > 0;
 }
 
+// Closing the exercise modal returns the URL to the edit view it belongs to —
+// but only when that view is actually on screen. The same modal is reachable
+// mid-workout via "edit current exercise", and rewriting the hash to #edit/...
+// there leaves the URL describing a screen the user isn't on, so a reload or a
+// back-press would drop them into the editor (or restart the workout).
+function restoreEditHash() {
+    if (!STATE.editingGroupId) return;
+    if (views.edit.classList.contains('hidden')) return;
+    updateHash('edit/' + STATE.editingGroupId);
+}
+
 document.addEventListener('keydown', (e) => {
     if (!_modalStack.length) return;
     const top = _modalStack[_modalStack.length - 1].el;
@@ -505,9 +516,7 @@ document.addEventListener('keydown', (e) => {
         e.preventDefault();
         closeModal(top);
         // The exercise modal doubles as a hash route; keep the URL in step
-        if (top === exerciseModal && STATE.editingGroupId) {
-            updateHash('edit/' + STATE.editingGroupId);
-        }
+        if (top === exerciseModal) restoreEditHash();
         return;
     }
 
@@ -1124,7 +1133,7 @@ saveExModalBtn.addEventListener('click', () => {
     closeModal(exerciseModal);
     renderEditExercises();
     persistCurrentGroup(); // AUTO-SAVE on add/update
-    if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+    restoreEditHash();
 });
 
 deleteExModalBtn.addEventListener('click', () => {
@@ -1133,21 +1142,21 @@ deleteExModalBtn.addEventListener('click', () => {
         closeModal(exerciseModal);
         renderEditExercises();
         persistCurrentGroup(); // AUTO-SAVE on delete
-        if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+        restoreEditHash();
     }
 });
 
 cancelExModalBtn.addEventListener('click', () => {
     closeModal(exerciseModal);
     // Restore hash to edit view
-    if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+    restoreEditHash();
 });
 
 // Click outside modal content to close (without saving)
 exerciseModal.addEventListener('click', (e) => {
     if (e.target === exerciseModal) {
         closeModal(exerciseModal);
-        if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+        restoreEditHash();
     }
 });
 
