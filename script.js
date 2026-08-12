@@ -5,7 +5,22 @@ const STATE = {
     history: [],
     editingGroupId: null,
     activeWorkout: null,
+    // Epoch ms of the last local mutation. Sync compares this against the
+    // server's copy so a stale server snapshot can't clobber newer local work.
+    updatedAt: 0,
 };
+
+// Date.now() alone collides when two items are created in the same
+// millisecond (rapid "+ Add", or an import loop). Group ids are localStorage
+// keys and hash-route segments, and will become foreign keys for workout
+// history, so they have to be genuinely unique. Base36 keeps them URL-safe.
+function uid() {
+    return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+// A single workout session is capped at 12h; a startedAt older than that is a
+// leftover from an abandoned session, not a workout still in progress.
+const MAX_SESSION_MS = 12 * 60 * 60 * 1000;
 
 const SYNC = {
     token: null,
@@ -193,7 +208,7 @@ window.addEventListener('hashchange', () => {
             clearInterval(workoutTimerInterval);
             STATE.activeWorkout = null;
         }
-        exerciseModal.classList.add('hidden');
+        closeModal(exerciseModal);
         switchView('home', true);
         renderHome();
     } else {
@@ -229,26 +244,42 @@ function loadData() {
             STATE.groups = parsed.groups || [];
             STATE.archived = parsed.archived || [];
             STATE.history = parsed.history || [];
+            STATE.updatedAt = parsed.updatedAt || 0;
         }
     }
 }
 
 function saveData() {
+    STATE.updatedAt = Date.now();
     safeSetItem('workoutTimerData', JSON.stringify({
         groups: STATE.groups,
         archived: STATE.archived,
-        history: STATE.history
+        history: STATE.history,
+        updatedAt: STATE.updatedAt
     }));
     debouncedSyncSave();
 }
 
+// Bump the local clock without rewriting groups/archived/history — used by the
+// progress writers, which change synced state but not the main data blob.
+function touchUpdatedAt() {
+    STATE.updatedAt = Date.now();
+    safeSetItem('workoutTimerData', JSON.stringify({
+        groups: STATE.groups,
+        archived: STATE.archived,
+        history: STATE.history,
+        updatedAt: STATE.updatedAt
+    }));
+}
+
 function saveWorkoutProgress() {
     if (!STATE.activeWorkout) return;
-    const { group, exIndex, setIndex, completedSets, completedRests, completedSetDurations, completedRestDurations } = STATE.activeWorkout;
+    const { group, exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations } = STATE.activeWorkout;
     safeSetItem('workoutProgress_' + group.id, JSON.stringify({
-        exIndex, setIndex, completedSets, completedRests, completedSetDurations, completedRestDurations,
+        exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations,
         timestamp: Date.now()
     }));
+    touchUpdatedAt();
     debouncedSyncSave();
 }
 
@@ -266,7 +297,87 @@ function loadWorkoutProgress(groupId) {
 
 function clearWorkoutProgress(groupId) {
     localStorage.removeItem('workoutProgress_' + groupId);
+    touchUpdatedAt();
     debouncedSyncSave();
+}
+
+// Saved progress is a snapshot of a routine as it was at the time. The routine
+// can gain, lose, resize, or reorder exercises afterwards, but every consumer
+// (startWorkout, updateWorkoutUI, the action button, renderHome) assumes the
+// progress arrays are parallel to group.exercises. An unreconciled snapshot
+// throws — a shorter completedSets kills the action button on the new
+// exercise, and an out-of-range exIndex makes the routine refuse to open at
+// all. Normalize on every read so those arrays are always exactly parallel.
+function reconcileProgress(group, saved) {
+    const exCount = group.exercises.length;
+    const src = (saved && typeof saved === 'object') ? saved : {};
+
+    const toLength = (value, make) => {
+        const out = Array.isArray(value) ? value.slice(0, exCount) : [];
+        while (out.length < exCount) out.push(make());
+        return out;
+    };
+
+    const completedSets = toLength(src.completedSets, () => []);
+    const completedRests = toLength(src.completedRests, () => []);
+    const completedSetDurations = toLength(src.completedSetDurations, () => ({}));
+    const completedRestDurations = toLength(src.completedRestDurations, () => ({}));
+
+    group.exercises.forEach((ex, i) => {
+        const totalSets = parseInt(ex.sets) || 3;
+        const isLast = i === exCount - 1;
+
+        // Drop markers for sets/rests that no longer exist (set count lowered,
+        // or an after-exercise rest on what is now the final exercise)
+        const sets = (Array.isArray(completedSets[i]) ? completedSets[i] : [])
+            .filter(s => Number.isInteger(s) && s >= 1 && s <= totalSets);
+        const rests = (Array.isArray(completedRests[i]) ? completedRests[i] : [])
+            .filter(r => Number.isInteger(r) && ((r === -1 && !isLast) || (r >= 1 && r < totalSets)));
+        completedSets[i] = sets;
+        completedRests[i] = rests;
+
+        // Durations are keyed by set/rest number — keep only the surviving ones
+        const keep = (durations, valid) => {
+            const src2 = (durations && typeof durations === 'object') ? durations : {};
+            const out = {};
+            valid.forEach(k => { if (src2[k] != null) out[k] = src2[k]; });
+            return out;
+        };
+        completedSetDurations[i] = keep(completedSetDurations[i], sets);
+        completedRestDurations[i] = keep(completedRestDurations[i], rests);
+    });
+
+    let exIndex = Number.isInteger(src.exIndex) ? src.exIndex : 0;
+    exIndex = Math.max(0, Math.min(exIndex, Math.max(0, exCount - 1)));
+
+    const totalAtEx = exCount > 0 ? (parseInt(group.exercises[exIndex].sets) || 3) : 1;
+    let setIndex = Number.isInteger(src.setIndex) ? src.setIndex : 1;
+    setIndex = Math.max(1, Math.min(setIndex, totalAtEx));
+
+    return {
+        exIndex, setIndex,
+        completedSets, completedRests,
+        completedSetDurations, completedRestDurations,
+        startedAt: typeof src.startedAt === 'number' ? src.startedAt : null,
+        timestamp: typeof src.timestamp === 'number' ? src.timestamp : null
+    };
+}
+
+// Convenience: read + reconcile in one step. Returns null when nothing is
+// stored, so callers can still distinguish "never started" from "reset".
+function loadReconciledProgress(group) {
+    const saved = loadWorkoutProgress(group.id);
+    if (!saved) return null;
+    return reconcileProgress(group, saved);
+}
+
+// A routine counts as complete when every exercise has all of its sets done.
+function isRoutineComplete(group, progress) {
+    if (!progress || group.exercises.length === 0) return false;
+    return group.exercises.every((ex, i) => {
+        const totalSets = parseInt(ex.sets) || 3;
+        return (progress.completedSets[i] || []).length >= totalSets;
+    });
 }
 
 // --- HELPER: THUMBNAIL LOGIC ---
@@ -325,6 +436,108 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+// --- SHARED: MODAL BEHAVIOUR ---
+// Every dialog opens and closes through these so keyboard handling lives in
+// one place: Escape closes, Tab stays inside the dialog instead of walking
+// into the page behind it, and closing returns focus to whatever opened it.
+// Visibility is still the `hidden` class — the workout-view edit flow watches
+// exercise-modal for exactly that class change.
+
+const _modalStack = [];
+
+// A node is only reachable if it actually renders a box. getClientRects()
+// beats offsetParent here because it is also correct for position:fixed.
+function isVisible(node) {
+    return !!node && typeof node.getClientRects === 'function' && node.getClientRects().length > 0;
+}
+
+function focusablesIn(el) {
+    const sel = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    // Filters out anything inside a .hidden branch, e.g. the Delete button on
+    // the exercise modal in "Add" mode
+    return Array.from(el.querySelectorAll(sel)).filter(isVisible);
+}
+
+function openModal(el) {
+    if (!el || !el.classList.contains('hidden')) return;
+    const returnTo = document.activeElement;
+    el.classList.remove('hidden');
+    _modalStack.push({ el, returnTo });
+    const targets = focusablesIn(el);
+    if (targets.length) {
+        targets[0].focus();
+    } else {
+        el.setAttribute('tabindex', '-1');
+        el.focus();
+    }
+}
+
+function closeModal(el) {
+    if (!el || el.classList.contains('hidden')) return;
+    el.classList.add('hidden');
+    const idx = _modalStack.findIndex(m => m.el === el);
+    if (idx === -1) return;
+    const [entry] = _modalStack.splice(idx, 1);
+    // Restore focus to whatever opened the dialog. Two ways that can fail: the
+    // trigger was removed (deleting an exercise destroys its card) or it is no
+    // longer rendered (most of these open from the settings menu, which closes
+    // behind the dialog) — focus() is a no-op on a display:none element.
+    if (entry.returnTo && document.contains(entry.returnTo) && isVisible(entry.returnTo) && entry.returnTo.focus) {
+        entry.returnTo.focus();
+    }
+    // Focus can still be sitting on a control inside the dialog we just hid, or
+    // have dropped to <body>. Either way, park it somewhere real and visible.
+    if (el.contains(document.activeElement) || document.activeElement === document.body || !document.activeElement) {
+        const fallback = document.getElementById('settings-btn');
+        if (fallback) fallback.focus();
+    }
+}
+
+function isModalOpen() {
+    return _modalStack.length > 0;
+}
+
+// Closing the exercise modal returns the URL to the edit view it belongs to —
+// but only when that view is actually on screen. The same modal is reachable
+// mid-workout via "edit current exercise", and rewriting the hash to #edit/...
+// there leaves the URL describing a screen the user isn't on, so a reload or a
+// back-press would drop them into the editor (or restart the workout).
+function restoreEditHash() {
+    if (!STATE.editingGroupId) return;
+    if (views.edit.classList.contains('hidden')) return;
+    updateHash('edit/' + STATE.editingGroupId);
+}
+
+document.addEventListener('keydown', (e) => {
+    if (!_modalStack.length) return;
+    const top = _modalStack[_modalStack.length - 1].el;
+
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal(top);
+        // The exercise modal doubles as a hash route; keep the URL in step
+        if (top === exerciseModal) restoreEditHash();
+        return;
+    }
+
+    if (e.key !== 'Tab') return;
+    const targets = focusablesIn(top);
+    if (!targets.length) { e.preventDefault(); return; }
+    const first = targets[0];
+    const last = targets[targets.length - 1];
+    // Wrap at both ends, and pull focus back in if it escaped entirely
+    if (!top.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+    }
+});
+
 // --- SHARED: PROGRESS PILLS ---
 
 function buildProgressPillsHtml(group, activeExIndex, completedSetsData) {
@@ -362,17 +575,20 @@ function renderHome() {
         return;
     }
 
+    // Read + reconcile each routine's progress exactly once per render. This
+    // used to run twice per routine (once here, once per card), parsing the
+    // same JSON both times — and renderHome fires on every keystroke of the
+    // routine-name input.
+    const progressByGroup = new Map();
+    STATE.groups.forEach(group => progressByGroup.set(group.id, loadReconciledProgress(group)));
+
     // Find the oldest fully-completed routine (only useful if 2+ exist)
     let oldestGroupId = null;
     let oldestTimestamp = Infinity;
     let completedCount = 0;
     STATE.groups.forEach(group => {
-        const saved = loadWorkoutProgress(group.id);
-        const allDone = saved && saved.completedSets && group.exercises.length > 0 && saved.completedSets.every((sets, ei) => {
-            const totalSets = parseInt(group.exercises[ei]?.sets) || 3;
-            return sets && sets.length >= totalSets;
-        });
-        if (allDone && saved.timestamp) {
+        const saved = progressByGroup.get(group.id);
+        if (isRoutineComplete(group, saved) && saved.timestamp) {
             completedCount++;
             if (saved.timestamp < oldestTimestamp) {
                 oldestTimestamp = saved.timestamp;
@@ -400,25 +616,18 @@ function renderHome() {
         card.addEventListener('drop', handleGroupDrop);
         card.addEventListener('dragend', handleGroupDragEnd);
 
-        const saved = loadWorkoutProgress(group.id);
+        const saved = progressByGroup.get(group.id);
         const completedSetsData = saved ? saved.completedSets : null;
         const pillsHtml = buildProgressPillsHtml(group, -1, completedSetsData);
-        const hasProgress = saved && saved.completedSets && saved.completedSets.some(arr => arr && arr.length > 0);
+        const hasProgress = saved && saved.completedSets.some(arr => arr && arr.length > 0);
 
         // Completion date from saved progress
         const completedDate = saved && saved.timestamp ? new Date(saved.timestamp) : null;
-        const allExercisesComplete = saved && saved.completedSets && group.exercises.length > 0 && saved.completedSets.every((sets, ei) => {
-            const totalSets = parseInt(group.exercises[ei]?.sets) || 3;
-            return sets && sets.length >= totalSets;
-        });
+        const allExercisesComplete = isRoutineComplete(group, saved);
         let completedDateHtml = '';
         if (allExercisesComplete && completedDate) {
             const diffMin = Math.floor((Date.now() - completedDate.getTime()) / 60000);
-            let ago;
-            if (diffMin < 1) ago = 'just now';
-            else if (diffMin < 60) ago = `${diffMin}m ago`;
-            else if (diffMin < 1440) ago = `${Math.floor(diffMin / 60)}h ${diffMin % 60}m ago`;
-            else ago = `${Math.floor(diffMin / 1440)}d ${Math.floor((diffMin % 1440) / 60)}h ago`;
+            const ago = formatTimeAgo(completedDate);
             // Color from green → yellow → orange → red over 1–14 days
             const diffDays = diffMin / 1440;
             let agoStyle = '';
@@ -535,7 +744,7 @@ document.getElementById('app-title').addEventListener('click', () => {
         clearInterval(workoutTimerInterval);
         STATE.activeWorkout = null;
     }
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     switchView('home');
     renderHome();
 });
@@ -557,7 +766,7 @@ function startEditing(skipHash) {
         editViewTitle.textContent = 'Edit Routine';
     } else {
         // AUTO-SAVE: Create a new group immediately
-        const newId = Date.now().toString();
+        const newId = uid();
         const newGroup = {
             id: newId,
             name: 'New Routine',
@@ -586,11 +795,12 @@ function persistCurrentGroup() {
         // Update name if typed, fallback to 'New Routine' if empty
         const name = groupNameInput.value.trim() || 'New Routine';
 
-        STATE.groups[groupIndex] = {
-            ...STATE.groups[groupIndex],
-            name: name,
-            exercises: tempExercises
-        };
+        // Mutate in place rather than replacing the object. STATE.activeWorkout
+        // holds a direct reference to this group; swapping in a fresh object
+        // detaches the running workout from the routine it is recording.
+        const group = STATE.groups[groupIndex];
+        group.name = name;
+        group.exercises = tempExercises.slice();
 
         renderHome(); // Update home list in background
         saveData();   // Save to local storage
@@ -832,6 +1042,7 @@ window.completeRoutineProgress = (groupId) => {
         completedRests,
         timestamp: Date.now()
     }));
+    touchUpdatedAt();
     debouncedSyncSave();
     renderHome();
 };
@@ -876,7 +1087,7 @@ window.openExerciseModal = (index = -1, skipHash) => {
         exInputs.betweenRest.value = 120;
     }
 
-    exerciseModal.classList.remove('hidden');
+    openModal(exerciseModal);
 };
 
 addExerciseBtn.addEventListener('click', () => openExerciseModal(-1));
@@ -909,7 +1120,7 @@ saveExModalBtn.addEventListener('click', () => {
         tempExercises[editingExerciseIndex] = exerciseData;
     } else {
         // Create new
-        exerciseData.id = Date.now().toString();
+        exerciseData.id = uid();
         tempExercises.push(exerciseData);
         targetIndex = tempExercises.length - 1;
     }
@@ -919,33 +1130,33 @@ saveExModalBtn.addEventListener('click', () => {
         fetchLinkMetadata(link, targetIndex);
     }
 
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     renderEditExercises();
     persistCurrentGroup(); // AUTO-SAVE on add/update
-    if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+    restoreEditHash();
 });
 
 deleteExModalBtn.addEventListener('click', () => {
     if (editingExerciseIndex > -1) {
         tempExercises.splice(editingExerciseIndex, 1);
-        exerciseModal.classList.add('hidden');
+        closeModal(exerciseModal);
         renderEditExercises();
         persistCurrentGroup(); // AUTO-SAVE on delete
-        if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+        restoreEditHash();
     }
 });
 
 cancelExModalBtn.addEventListener('click', () => {
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     // Restore hash to edit view
-    if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+    restoreEditHash();
 });
 
 // Click outside modal content to close (without saving)
 exerciseModal.addEventListener('click', (e) => {
     if (e.target === exerciseModal) {
-        exerciseModal.classList.add('hidden');
-        if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
+        closeModal(exerciseModal);
+        restoreEditHash();
     }
 });
 
@@ -1109,56 +1320,39 @@ window.closeAllCardMenus = () => {
 // --- WORKOUT MODE LOGIC ---
 
 let workoutTimerInterval;
-let workoutStartTime;
 
 window.startWorkout = (groupId, skipHash) => {
     const group = STATE.groups.find(g => g.id === groupId);
     if (!group || group.exercises.length === 0) return;
 
+    // reconcileProgress guarantees every array is parallel to group.exercises
+    // and that exIndex/setIndex are in range, whatever the routine looked like
+    // when the snapshot was written.
+    const saved = loadWorkoutProgress(groupId);
+    const progress = reconcileProgress(group, saved);
+
+    // Resume the original session clock when picking a workout back up, so a
+    // session interrupted and resumed reports its true elapsed time rather
+    // than restarting from zero. A fully-complete or long-stale snapshot means
+    // this is a new session instead.
+    const resumable = progress.startedAt
+        && (Date.now() - progress.startedAt) < MAX_SESSION_MS
+        && !isRoutineComplete(group, progress);
+
     STATE.activeWorkout = {
         group: group,
-        exIndex: 0,
-        setIndex: 1,
+        exIndex: progress.exIndex,
+        setIndex: progress.setIndex,
         state: 'IDLE',
         setStartTime: null,
         restEndTime: null,
-        completedSets: [],
-        completedRests: [],
-        completedSetDurations: [],
-        completedRestDurations: []
+        startedAt: resumable ? progress.startedAt : Date.now(),
+        completedSets: progress.completedSets,
+        completedRests: progress.completedRests,
+        completedSetDurations: progress.completedSetDurations,
+        completedRestDurations: progress.completedRestDurations
     };
 
-    // Initialize completed sets/rests tracking
-    group.exercises.forEach(() => {
-        STATE.activeWorkout.completedSets.push([]);
-        STATE.activeWorkout.completedRests.push([]);
-        STATE.activeWorkout.completedSetDurations.push({});
-        STATE.activeWorkout.completedRestDurations.push({});
-    });
-
-    // Load saved progress if any
-    const saved = loadWorkoutProgress(groupId);
-    if (saved) {
-        STATE.activeWorkout.exIndex = saved.exIndex || 0;
-        STATE.activeWorkout.setIndex = saved.setIndex || 1;
-        if (saved.completedSets) STATE.activeWorkout.completedSets = saved.completedSets;
-        if (saved.completedRests) STATE.activeWorkout.completedRests = saved.completedRests;
-        if (saved.completedSetDurations) {
-            STATE.activeWorkout.completedSetDurations = saved.completedSetDurations;
-            // Ensure parallel length with exercises
-            while (STATE.activeWorkout.completedSetDurations.length < group.exercises.length) {
-                STATE.activeWorkout.completedSetDurations.push({});
-            }
-        }
-        if (saved.completedRestDurations) {
-            STATE.activeWorkout.completedRestDurations = saved.completedRestDurations;
-            while (STATE.activeWorkout.completedRestDurations.length < group.exercises.length) {
-                STATE.activeWorkout.completedRestDurations.push({});
-            }
-        }
-    }
-
-    workoutStartTime = Date.now();
     startWorkoutTimer();
     updateWorkoutUI();
     switchView('workout', true);
@@ -1189,9 +1383,12 @@ function startWorkoutTimer() {
 }
 
 function formatTimeSeconds(sec) {
-    const m = Math.floor(sec / 60).toString().padStart(2, '0');
-    const s = (sec % 60).toString().padStart(2, '0');
-    return `${m}:${s}`;
+    const h = Math.floor(sec / 3600);
+    const mm = Math.floor((sec % 3600) / 60).toString().padStart(2, '0');
+    const ss = (sec % 60).toString().padStart(2, '0');
+    // Hours only appear past the 1h mark, so the set/rest timer keeps its MM:SS
+    // shape while a long session no longer reports "90:00" for an hour and a half.
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 function formatSetDuration(sec) {
@@ -1619,6 +1816,9 @@ document.addEventListener('keydown', (e) => {
     // Don't intercept when typing in inputs, textareas, or selects
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    // Nor when a dialog is open over the workout view — Space there belongs to
+    // whichever button has focus, not to the set timer behind it
+    if (isModalOpen()) return;
     // Only trigger during an active workout on the workout view
     if (!STATE.activeWorkout || views.workout.classList.contains('hidden')) return;
     e.preventDefault();
@@ -1903,20 +2103,28 @@ document.getElementById('edit-current-exercise').addEventListener('click', () =>
 });
 
 function finishWorkout() {
+    if (!STATE.activeWorkout) return;
     clearInterval(workoutTimerInterval);
 
-    const elapsedSeconds = Math.floor((Date.now() - workoutStartTime) / 1000);
-    const duration = formatTimeSeconds(elapsedSeconds);
+    const { group, startedAt } = STATE.activeWorkout;
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
 
-    // Record in history but keep progress visible on home page
+    // durationSec is the machine-readable value; the formatted string stays so
+    // entries written here still render in older builds reading `duration`.
     STATE.history.unshift({
         date: new Date().toISOString(),
-        groupId: STATE.activeWorkout.group.id,
-        groupName: STATE.activeWorkout.group.name,
-        duration: duration
+        groupId: group.id,
+        groupName: group.name,
+        durationSec: elapsedSeconds,
+        duration: formatTimeSeconds(elapsedSeconds)
     });
-    saveData();
     saveWorkoutProgress(); // preserve completed sets so home shows them
+    saveData();
+
+    // The session is over. Leaving activeWorkout set kept a stale routine
+    // reference alive and let later writes reopen finished progress.
+    STATE.activeWorkout = null;
+
     switchView('home');
     renderHome();
 }
@@ -1938,10 +2146,19 @@ document.getElementById('reset-all-btn').addEventListener('click', (e) => {
 
 // --- BACKUP LOGIC ---
 
-backupBtn.addEventListener('click', () => backupModal.classList.remove('hidden'));
-closeBackupBtn.addEventListener('click', () => backupModal.classList.add('hidden'));
+backupBtn.addEventListener('click', () => openModal(backupModal));
+
+// The Import control is a <label> pointing at a hidden file input, so a click
+// works but Enter/Space did nothing. With tabindex it can be reached; wire the
+// keys a real button would respond to.
+document.querySelector('label[for="import-file"]').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    importFile.click();
+});
+closeBackupBtn.addEventListener('click', () => closeModal(backupModal));
 backupModal.addEventListener('click', (e) => {
-    if (e.target === backupModal) backupModal.classList.add('hidden');
+    if (e.target === backupModal) closeModal(backupModal);
 });
 
 exportBtn.addEventListener('click', () => {
@@ -2019,7 +2236,7 @@ importFile.addEventListener('change', (e) => {
 
                 saveData();
                 renderHome();
-                backupModal.classList.add('hidden');
+                closeModal(backupModal);
                 alert('Data loaded successfully!');
             } else {
                 alert('Invalid file format');
@@ -2149,20 +2366,20 @@ window.openHistoryForWorkout = (groupId, groupName) => {
     historyFilterValue = groupName;
     historyFilterLabel.textContent = groupName;
     renderHistory();
-    historyModal.classList.remove('hidden');
+    openModal(historyModal);
 };
 
 viewHistoryBtn.addEventListener('click', () => {
     historyFilterValue = 'all';
     historyFilterLabel.textContent = 'All Workouts';
     renderHistory();
-    historyModal.classList.remove('hidden');
+    openModal(historyModal);
 });
 
-closeHistoryBtn.addEventListener('click', () => historyModal.classList.add('hidden'));
+closeHistoryBtn.addEventListener('click', () => closeModal(historyModal));
 
 historyModal.addEventListener('click', (e) => {
-    if (e.target === historyModal) historyModal.classList.add('hidden');
+    if (e.target === historyModal) closeModal(historyModal);
 });
 
 clearHistoryBtn.addEventListener('click', () => {
@@ -2175,8 +2392,31 @@ clearHistoryBtn.addEventListener('click', () => {
 // Delete All Data button logic
 const deleteAllDataBtn = document.getElementById('delete-all-data-btn');
 if (deleteAllDataBtn) {
-    deleteAllDataBtn.addEventListener('click', () => {
+    deleteAllDataBtn.addEventListener('click', async () => {
         if (!confirm('WARNING: This will permanently delete ALL routines, history, and settings. This cannot be undone. Are you sure?')) return;
+
+        // localStorage.clear() touches neither the HttpOnly wt_token cookie nor
+        // the JS wt_sync_token fallback cookie, so a synced account stayed
+        // authenticated across the reload and the next startup pull restored
+        // everything that was just deleted. Unlink on all three paths first.
+        // The server-side copy is left intact and is still reachable with the
+        // device link — this clears the data off this device.
+        if (SYNC.enabled || SYNC.token) {
+            clearTimeout(SYNC._saveTimeout);
+            SYNC._saveTimeout = null;
+            SYNC._dirty = false;
+            SYNC.enabled = false;
+            try {
+                await fetch('api.php?action=logout', {
+                    headers: getSyncHeaders(),
+                    credentials: 'same-origin'
+                });
+            } catch (e) { /* offline — the local clears below still apply */ }
+            SYNC.token = null;
+            SYNC.name = null;
+        }
+        clearSyncToken(); // drops the wt_sync_token / wt_sync_name JS cookies
+
         localStorage.clear();
         STATE.groups = [];
         STATE.archived = [];
@@ -2289,13 +2529,13 @@ document.getElementById('archive-select-all').addEventListener('change', (e) => 
 
 viewArchiveBtn.addEventListener('click', () => {
     renderArchive();
-    archiveModal.classList.remove('hidden');
+    openModal(archiveModal);
 });
 
-closeArchiveBtn.addEventListener('click', () => archiveModal.classList.add('hidden'));
+closeArchiveBtn.addEventListener('click', () => closeModal(archiveModal));
 
 archiveModal.addEventListener('click', (e) => {
-    if (e.target === archiveModal) archiveModal.classList.add('hidden');
+    if (e.target === archiveModal) closeModal(archiveModal);
 });
 
 // --- CLOUD SYNC LOGIC ---
@@ -2381,11 +2621,13 @@ function buildSyncPayload() {
         groups: STATE.groups,
         archived: STATE.archived,
         history: STATE.history,
-        progress: progress
+        progress: progress,
+        updatedAt: STATE.updatedAt
     };
 }
 
-function applySyncData(data) {
+// `force` = the user explicitly asked for the server's copy (Link This Device).
+function applySyncData(data, force) {
     if (!data) return;
 
     // Only overwrite if server actually has data; don't nuke local data with empty server state
@@ -2396,6 +2638,18 @@ function applySyncData(data) {
 
     if (!hasServerData && hasLocalData) {
         // Server is empty but we have local data — push local to server instead of wiping
+        debouncedSyncSave();
+        return;
+    }
+
+    // A startup pull must not discard newer local work. The realistic case is
+    // finishing a workout offline: the debounced save never reached the server,
+    // so the server still holds an older snapshot. Push local instead.
+    // Legacy server data has no updatedAt (reads as 0) and loses to any local
+    // change, which is the safe direction — nothing local is destroyed.
+    const serverUpdatedAt = typeof data.updatedAt === 'number' ? data.updatedAt : 0;
+    if (!force && hasLocalData && STATE.updatedAt > serverUpdatedAt) {
+        console.warn('Local data is newer than the server copy — pushing local instead of overwriting.');
         debouncedSyncSave();
         return;
     }
@@ -2422,12 +2676,43 @@ function applySyncData(data) {
         });
     }
 
+    // Adopt the server's clock so the next comparison is against what we just
+    // applied, not the local edit that this pull superseded.
+    STATE.updatedAt = serverUpdatedAt || Date.now();
+
     // Update localStorage main data
     safeSetItem('workoutTimerData', JSON.stringify({
         groups: STATE.groups,
         archived: STATE.archived,
-        history: STATE.history
+        history: STATE.history,
+        updatedAt: STATE.updatedAt
     }));
+
+    // A sync landing mid-workout replaces every group object, detaching the
+    // running session from the routine it is recording. Re-point it at the new
+    // object, reconciled against the (possibly reshaped) exercise list. The
+    // live session is the source of position here, not the server's snapshot —
+    // the user should keep their place rather than being yanked to another set.
+    if (STATE.activeWorkout) {
+        const fresh = STATE.groups.find(g => g.id === STATE.activeWorkout.group.id);
+        if (fresh && fresh.exercises.length > 0) {
+            const p = reconcileProgress(fresh, STATE.activeWorkout);
+            STATE.activeWorkout.group = fresh;
+            STATE.activeWorkout.exIndex = p.exIndex;
+            STATE.activeWorkout.setIndex = p.setIndex;
+            STATE.activeWorkout.completedSets = p.completedSets;
+            STATE.activeWorkout.completedRests = p.completedRests;
+            STATE.activeWorkout.completedSetDurations = p.completedSetDurations;
+            STATE.activeWorkout.completedRestDurations = p.completedRestDurations;
+            updateWorkoutUI();
+        } else {
+            // The routine was deleted on another device — end the session
+            clearInterval(workoutTimerInterval);
+            STATE.activeWorkout = null;
+            switchView('home');
+        }
+    }
+
     renderHome();
 }
 
@@ -2470,7 +2755,9 @@ function debouncedSyncSave() {
     }, 500);
 }
 
-async function syncLoad() {
+// `force` pulls the server's copy even when local looks newer — only for an
+// explicit "Link This Device", where adopting the account is the whole point.
+async function syncLoad(force) {
     if (!SYNC.enabled) return;
     setSyncingState(true);
     try {
@@ -2481,7 +2768,7 @@ async function syncLoad() {
         if (!resp.ok) return;
         const result = await resp.json();
         if (result.data) {
-            applySyncData(result.data);
+            applySyncData(result.data, force);
         }
     } catch (e) {
         console.warn('Sync load network error:', e.message);
@@ -2504,7 +2791,7 @@ async function checkSyncAuth() {
         window.history.replaceState({}, '', cleanUrl);
 
         // Show modal with token pre-filled for PIN entry
-        syncModal.classList.remove('hidden');
+        openModal(syncModal);
         document.getElementById('sync-token-input').value = urlToken;
         updateSyncUI();
         return;
@@ -2552,12 +2839,12 @@ document.getElementById('sync-btn').addEventListener('click', (e) => {
     settingsMenu.classList.add('hidden');
     updateSyncUI();
     syncError.classList.add('hidden');
-    syncModal.classList.remove('hidden');
+    openModal(syncModal);
 });
 
-document.getElementById('close-sync').addEventListener('click', () => syncModal.classList.add('hidden'));
+document.getElementById('close-sync').addEventListener('click', () => closeModal(syncModal));
 syncModal.addEventListener('click', (e) => {
-    if (e.target === syncModal) syncModal.classList.add('hidden');
+    if (e.target === syncModal) closeModal(syncModal);
 });
 
 // Register
@@ -2624,8 +2911,8 @@ document.getElementById('sync-login-btn').addEventListener('click', async () => 
         saveSyncToken(tokenInput, result.name);
         updateSyncUI();
 
-        // Load data from server (replaces local)
-        await syncLoad();
+        // Load data from server (replaces local) — explicit, so force the pull
+        await syncLoad(true);
     } catch (e) {
         showSyncError('Network error — check your connection');
     }
@@ -2672,7 +2959,7 @@ document.getElementById('sync-logout-btn').addEventListener('click', async () =>
 syncIndicator.addEventListener('click', () => {
     updateSyncUI();
     syncError.classList.add('hidden');
-    syncModal.classList.remove('hidden');
+    openModal(syncModal);
 });
 
 // --- COLLAPSIBLE WORKOUT HEADER (mobile) with text FLIP ---

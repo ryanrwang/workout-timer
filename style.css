@@ -1,6 +1,5 @@
 :root {
     --bg-color: #0d0d0d;
-    --card-bg: rgba(255, 255, 255, 0.05);
     --text-main: #ffffff;
     --text-muted: #a0a0a0;
     --primary: #00ff9d;
@@ -11,9 +10,27 @@
     --danger: #ff4d4d;
     --rest-color: #ffd700;
     /* Gold for Rest */
+    --rest-accent: #ffa500;
+    /* Warmer amber companion to --rest-color: rest glows, tints, spin gradient */
     --work-color: #00ff9d;
     /* Green for Work */
-    --glass-border: 1px solid rgba(255, 255, 255, 0.1);
+    --surface: #ffffff;
+    /* Base for the translucent panel/border tints layered over --bg-color */
+    --shadow: #000000;
+    /* Base for drop shadows and modal scrims */
+
+    /* RGB triplets of the colors above. rgba() can't take a hex custom
+       property, so every translucent tint needs the channels separately:
+       rgba(var(--primary-rgb), 0.15). Keep each in sync with its hex twin. */
+    --primary-rgb: 0, 255, 157;
+    --danger-rgb: 255, 77, 77;
+    --rest-color-rgb: 255, 215, 0;
+    --rest-accent-rgb: 255, 165, 0;
+    --surface-rgb: 255, 255, 255;
+    --shadow-rgb: 0, 0, 0;
+
+    --card-bg: rgba(var(--surface-rgb), 0.05);
+    --glass-border: 1px solid rgba(var(--surface-rgb), 0.1);
     --font-main: 'Inter', sans-serif;
 }
 
@@ -98,7 +115,7 @@ h1 {
 }
 
 .group-card:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
 }
 
 .card-top-row {
@@ -161,9 +178,9 @@ h1 {
 }
 
 .exercise-card:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
     transform: translateY(-2px);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+    box-shadow: 0 4px 12px rgba(var(--shadow-rgb), 0.2);
 }
 
 .exercise-card.dragging {
@@ -184,7 +201,7 @@ h1 {
     height: 80px;
     border-radius: 10px;
     object-fit: cover;
-    background: rgba(0, 0, 0, 0.3);
+    background: rgba(var(--shadow-rgb), 0.3);
     flex-shrink: 0;
 }
 
@@ -203,8 +220,8 @@ h1 {
     height: auto;
     border-radius: 12px;
     object-fit: contain;
-    border: 2px solid rgba(255, 255, 255, 0.15);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.6);
+    border: 2px solid rgba(var(--surface-rgb), 0.15);
+    box-shadow: 0 8px 32px rgba(var(--shadow-rgb), 0.6);
     z-index: 100;
     pointer-events: none;
 }
@@ -258,7 +275,7 @@ h1 {
 .large-input {
     background: transparent;
     border: none;
-    border-bottom: 2px solid rgba(255, 255, 255, 0.1);
+    border-bottom: 2px solid rgba(var(--surface-rgb), 0.1);
     font-size: 1.8rem;
     font-weight: 700;
     padding: 8px 0;
@@ -288,8 +305,8 @@ label {
 
 input,
 select {
-    background: rgba(0, 0, 0, 0.3);
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(var(--shadow-rgb), 0.3);
+    border: 1px solid rgba(var(--surface-rgb), 0.25);
     border-radius: 8px;
     padding: 10px;
     color: var(--text-main);
@@ -297,7 +314,10 @@ select {
     width: 100%;
 }
 
-/* Only selects get the dropdown caret */
+/* Only selects get the dropdown caret.
+   The caret's fill (%23a0a0a0) is the one colour that can't use a custom
+   property — it lives inside a data: URI, which var() can't reach. Keep it in
+   sync with --text-muted by hand if that ever changes. */
 select {
     appearance: none;
     -webkit-appearance: none;
@@ -324,7 +344,7 @@ select {
 
 .input-group input {
     border-radius: 8px 0 0 8px;
-    border-right: 1px solid rgba(255, 255, 255, 0.1);
+    border-right: 1px solid rgba(var(--surface-rgb), 0.1);
 }
 
 input:focus,
@@ -414,7 +434,7 @@ select:focus {
 }
 
 .reps-badge {
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
     border: var(--glass-border);
     border-radius: 20px;
     padding: 4px 14px;
@@ -429,7 +449,7 @@ select:focus {
     max-width: 88px;
     height: 88px;
     background: var(--card-bg);
-    border: 2px solid rgba(255, 255, 255, 0.12);
+    border: 2px solid rgba(var(--surface-rgb), 0.12);
     border-radius: 14px;
     padding: 12px 10px;
     display: flex;
@@ -503,13 +523,13 @@ select:focus {
 }
 
 .set-card.pending .set-number {
-    color: rgba(255, 255, 255, 0.5);
+    color: rgba(var(--surface-rgb), 0.5);
 }
 
 /* Active set */
 .set-card.active {
     border-color: var(--primary);
-    box-shadow: 0 0 12px rgba(0, 255, 157, 0.15);
+    box-shadow: 0 0 12px rgba(var(--primary-rgb), 0.15);
     opacity: 1;
 }
 
@@ -519,8 +539,8 @@ select:focus {
 
 /* Completed set */
 .set-card.completed {
-    border-color: rgba(0, 255, 157, 0.3);
-    background: rgba(0, 255, 157, 0.08);
+    border-color: rgba(var(--primary-rgb), 0.3);
+    background: rgba(var(--primary-rgb), 0.08);
     opacity: 1;
 }
 
@@ -532,7 +552,7 @@ select:focus {
 .set-card.rest-card {
     opacity: 0.6;
     border-style: dashed;
-    border-color: rgba(255, 215, 0, 0.2);
+    border-color: rgba(var(--rest-color-rgb), 0.2);
 }
 
 .set-card.rest-card .set-label {
@@ -542,7 +562,7 @@ select:focus {
 .set-card.rest-card .set-number {
     font-size: 1.3rem;
     font-weight: 700;
-    color: rgba(255, 215, 0, 0.5);
+    color: rgba(var(--rest-color-rgb), 0.5);
 }
 
 /* Active rest */
@@ -550,7 +570,7 @@ select:focus {
     opacity: 1;
     border-color: var(--rest-color);
     border-style: solid;
-    box-shadow: 0 0 12px rgba(255, 165, 0, 0.2);
+    box-shadow: 0 0 12px rgba(var(--rest-accent-rgb), 0.2);
 }
 
 .set-card.rest-card.rest-active .set-number {
@@ -560,9 +580,9 @@ select:focus {
 /* Completed rest */
 .set-card.rest-card.rest-done {
     opacity: 1;
-    border-color: rgba(255, 165, 0, 0.3);
+    border-color: rgba(var(--rest-accent-rgb), 0.3);
     border-style: solid;
-    background: rgba(255, 165, 0, 0.08);
+    background: rgba(var(--rest-accent-rgb), 0.08);
 }
 
 .set-card.rest-card.rest-done .set-number {
@@ -580,8 +600,8 @@ select:focus {
         linear-gradient(var(--bg-color), var(--bg-color)) padding-box,
         conic-gradient(from var(--spin-angle),
             var(--primary) 0deg,
-            rgba(0, 255, 157, 0.18) 70deg,
-            rgba(0, 255, 157, 0.18) 290deg,
+            rgba(var(--primary-rgb), 0.18) 70deg,
+            rgba(var(--primary-rgb), 0.18) 290deg,
             var(--primary) 360deg) border-box;
     animation: set-border-spin 1.6s linear infinite;
 }
@@ -591,8 +611,8 @@ select:focus {
         linear-gradient(var(--bg-color), var(--bg-color)) padding-box,
         conic-gradient(from var(--spin-angle),
             var(--rest-color) 0deg,
-            rgba(255, 165, 0, 0.18) 70deg,
-            rgba(255, 165, 0, 0.18) 290deg,
+            rgba(var(--rest-accent-rgb), 0.18) 70deg,
+            rgba(var(--rest-accent-rgb), 0.18) 290deg,
             var(--rest-color) 360deg) border-box;
 }
 
@@ -619,7 +639,7 @@ select:focus {
 
 .btn-icon:hover {
     color: var(--text-main);
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
 }
 
 .sets-section-header {
@@ -690,22 +710,22 @@ select:focus {
     font-size: 0.72rem;
     padding: 5px 12px;
     border-radius: 20px;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.05);
+    border: 1px solid rgba(var(--surface-rgb), 0.1);
     color: var(--text-muted);
     white-space: nowrap;
     transition: all 0.25s ease;
 }
 
 .progress-pill.active {
-    background: rgba(0, 255, 157, 0.12);
+    background: rgba(var(--primary-rgb), 0.12);
     border-color: var(--primary);
     color: var(--primary);
     font-weight: 600;
 }
 
 .progress-pill:hover {
-    border-color: rgba(255, 255, 255, 0.25);
+    border-color: rgba(var(--surface-rgb), 0.25);
 }
 
 .progress-dots {
@@ -718,7 +738,7 @@ select:focus {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: rgba(255, 255, 255, 0.15);
+    background: rgba(var(--surface-rgb), 0.15);
 }
 
 .progress-dot.done {
@@ -740,7 +760,7 @@ select:focus {
     padding: 10px 12px;
     border-radius: 10px;
     background: var(--card-bg);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(var(--surface-rgb), 0.1);
     color: var(--text-main);
     font-size: 1.1rem;
     text-align: left;
@@ -774,12 +794,12 @@ select:focus {
     font-variant-numeric: tabular-nums;
     line-height: 1;
     color: var(--work-color);
-    text-shadow: 0 0 20px rgba(0, 255, 157, 0.1);
+    text-shadow: 0 0 20px rgba(var(--primary-rgb), 0.1);
 }
 
 .timer-display-large.rest-mode {
     color: var(--rest-color);
-    text-shadow: 0 0 20px rgba(255, 215, 0, 0.2);
+    text-shadow: 0 0 20px rgba(var(--rest-color-rgb), 0.2);
 }
 
 /* Flashing pulse when idle and waiting for user to start a set */
@@ -790,11 +810,11 @@ select:focus {
 @keyframes idlePulse {
     0%, 100% {
         opacity: 1;
-        text-shadow: 0 0 20px rgba(0, 255, 157, 0.1);
+        text-shadow: 0 0 20px rgba(var(--primary-rgb), 0.1);
     }
     50% {
         opacity: 0.35;
-        text-shadow: 0 0 8px rgba(0, 255, 157, 0.05);
+        text-shadow: 0 0 8px rgba(var(--primary-rgb), 0.05);
     }
 }
 
@@ -806,8 +826,8 @@ select:focus {
 
 /* Resting badge */
 .reps-badge.resting {
-    background: rgba(255, 215, 0, 0.15);
-    border-color: rgba(255, 215, 0, 0.3);
+    background: rgba(var(--rest-color-rgb), 0.15);
+    border-color: rgba(var(--rest-color-rgb), 0.3);
     color: var(--rest-color);
     font-weight: 600;
 }
@@ -831,7 +851,7 @@ select:focus {
     appearance: none;
     width: 100px;
     height: 4px;
-    background: rgba(255, 255, 255, 0.15);
+    background: rgba(var(--surface-rgb), 0.15);
     border-radius: 2px;
     outline: none;
     border: none;
@@ -906,15 +926,15 @@ select:focus {
     display: flex;
     align-items: center;
     justify-content: center;
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(var(--surface-rgb), 0.1);
     /* Match other secondary buttons */
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(var(--surface-rgb), 0.05);
     border-radius: 8px;
     color: var(--text-muted);
 }
 
 #settings-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
     color: var(--text-main);
 }
 
@@ -932,7 +952,7 @@ select:focus {
 /* Card Dropdown updates */
 .dropdown-divider {
     height: 1px;
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
     margin: 6px 0;
 }
 
@@ -941,7 +961,7 @@ select:focus {
 }
 
 .danger-text:hover {
-    background: rgba(255, 77, 77, 0.15) !important;
+    background: rgba(var(--danger-rgb), 0.15) !important;
 }
 
 /* Exercise Tags on Routine Cards */
@@ -953,8 +973,8 @@ select:focus {
 }
 
 .ex-tag {
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.06);
+    border: 1px solid rgba(var(--surface-rgb), 0.08);
     border-radius: 20px;
     padding: 3px 10px;
     font-size: 0.75rem;
@@ -969,7 +989,7 @@ select:focus {
     left: 0;
     width: 100%;
     height: 100%;
-    background: rgba(0, 0, 0, 0.8);
+    background: rgba(var(--shadow-rgb), 0.8);
     display: flex;
     justify-content: center;
     align-items: center;
@@ -1017,7 +1037,7 @@ select:focus {
 
 .close-btn:hover {
     color: var(--text-main);
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
 }
 
 .close-btn .material-icons-outlined {
@@ -1067,22 +1087,22 @@ select:focus {
 @keyframes btnPulse {
     0%, 100% {
         opacity: 1;
-        box-shadow: 0 0 0 rgba(0, 255, 157, 0);
+        box-shadow: 0 0 0 rgba(var(--primary-rgb), 0);
     }
     50% {
         opacity: 0.4;
-        box-shadow: 0 0 18px rgba(0, 255, 157, 0.35);
+        box-shadow: 0 0 18px rgba(var(--primary-rgb), 0.35);
     }
 }
 
 .btn.secondary {
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
     color: var(--text-main);
     transition: all 0.2s ease;
 }
 
 .btn.secondary:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.2);
+    background: rgba(var(--surface-rgb), 0.2);
     transform: translateY(-1px);
 }
 
@@ -1117,7 +1137,7 @@ select:focus {
 }
 
 .btn.outline {
-    border: 1px solid rgba(255, 255, 255, 0.2);
+    border: 1px solid rgba(var(--surface-rgb), 0.2);
     background: transparent;
     color: var(--text-muted);
 }
@@ -1151,7 +1171,7 @@ select:focus {
 
 .divider {
     height: 1px;
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(var(--surface-rgb), 0.1);
     margin: 20px 0;
 }
 
@@ -1185,8 +1205,8 @@ select:focus {
     justify-content: space-between;
     width: 100%;
     padding: 10px 12px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(var(--surface-rgb), 0.08);
+    border: 1px solid rgba(var(--surface-rgb), 0.2);
     border-radius: 8px;
     color: var(--text-main);
     font-family: var(--font-main);
@@ -1196,7 +1216,7 @@ select:focus {
 }
 
 .history-filter-btn:hover {
-    border-color: rgba(255, 255, 255, 0.35);
+    border-color: rgba(var(--surface-rgb), 0.35);
 }
 
 .history-filter-arrow {
@@ -1215,13 +1235,13 @@ select:focus {
     left: 0;
     right: 0;
     background: var(--menu-bg);
-    border: 1px solid rgba(255, 255, 255, 0.15);
+    border: 1px solid rgba(var(--surface-rgb), 0.15);
     border-radius: 10px;
     padding: 4px 0;
     max-height: 200px;
     overflow-y: auto;
     z-index: 10;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.5);
 }
 
 .history-filter-options.hidden {
@@ -1243,7 +1263,7 @@ select:focus {
 }
 
 .history-filter-option:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
 }
 
 .history-filter-option.active {
@@ -1264,7 +1284,7 @@ select:focus {
 }
 
 .history-entry {
-    background: rgba(255, 255, 255, 0.04);
+    background: rgba(var(--surface-rgb), 0.04);
     border: var(--glass-border);
     border-radius: 12px;
     padding: 12px 14px;
@@ -1301,7 +1321,7 @@ select:focus {
     padding: 4px 0;
     min-width: 160px;
     z-index: 100;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.4);
 }
 
 .dropdown-item {
@@ -1325,7 +1345,7 @@ select:focus {
 }
 
 .dropdown-item:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
 }
 
 .dropdown-item.disabled {
@@ -1364,7 +1384,7 @@ select:focus {
     padding: 4px 0;
     min-width: 120px;
     z-index: 100;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 8px 24px rgba(var(--shadow-rgb), 0.4);
 }
 
 .card-dropdown-menu .dropdown-item {
@@ -1461,7 +1481,7 @@ select:focus {
     align-items: center;
     justify-content: space-between;
     padding: 8px 0;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    border-bottom: 1px solid rgba(var(--surface-rgb), 0.08);
     margin-bottom: 8px;
 }
 
@@ -1520,7 +1540,7 @@ select:focus {
 }
 
 .sync-form-group input {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(var(--surface-rgb), 0.08);
     border: var(--glass-border);
     border-radius: 10px;
     padding: 10px 14px;
@@ -1548,7 +1568,7 @@ select:focus {
 .sync-divider::after {
     content: '';
     flex: 1;
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    border-top: 1px solid rgba(var(--surface-rgb), 0.1);
 }
 
 .sync-status-badge {
@@ -1556,8 +1576,8 @@ select:focus {
     align-items: center;
     gap: 8px;
     padding: 12px 16px;
-    background: rgba(0, 255, 157, 0.08);
-    border: 1px solid rgba(0, 255, 157, 0.2);
+    background: rgba(var(--primary-rgb), 0.08);
+    border: 1px solid rgba(var(--primary-rgb), 0.2);
     border-radius: 12px;
     color: var(--primary);
     font-size: 0.95rem;
@@ -1729,7 +1749,7 @@ select:focus {
         height: 44px;
         border-radius: 8px;
         object-fit: cover;
-        background: rgba(0, 0, 0, 0.3);
+        background: rgba(var(--shadow-rgb), 0.3);
         flex-shrink: 0;
         transition: opacity 0.2s ease,
                     width 0.25s cubic-bezier(.4,0,.2,1),

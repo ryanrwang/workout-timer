@@ -1,6 +1,9 @@
 # User data (contains password hashes)
 data/users/*.json
 
+# Rate-limit counters (runtime state, regenerated as needed)
+data/ratelimit.json
+
 # Environment files
 .env
 .env.*
