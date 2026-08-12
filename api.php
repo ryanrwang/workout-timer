@@ -3,9 +3,20 @@ header('Content-Type: application/json');
 header('Cache-Control: no-store');
 
 $DATA_DIR = __DIR__ . '/data/users/';
+$RATE_FILE = __DIR__ . '/data/ratelimit.json';
 $COOKIE_NAME = 'wt_token';
 $COOKIE_DAYS = 365;
 $MAX_PAYLOAD_BYTES = 1048576; // 1 MB — real payloads are ~13 KB
+
+// Login throttle: a token + PIN pair with no attempt limit can be brute-forced
+// offline-style over the network, and PINs are short by design.
+$LOGIN_MAX_PER_TOKEN = 5;    // wrong PINs for one token before a cooldown
+$LOGIN_MAX_PER_IP = 20;      // wrong PINs from one address across all tokens
+$LOGIN_WINDOW = 900;         // 15 minutes
+// Registration throttle: each account creates a file, so uncapped signups are
+// a way to fill the host's disk.
+$REGISTER_MAX_PER_IP = 10;
+$REGISTER_WINDOW = 3600;     // 1 hour
 
 // Ensure data directory exists
 if (!is_dir($DATA_DIR)) {
@@ -110,6 +121,84 @@ function respond($data, $code = 200) {
     exit;
 }
 
+// --- RATE LIMITING ---
+// One small JSON file holds every counter, pruned on each write so it can't
+// grow without bound. Keys are hashed: the file should never hold a raw IP or
+// a raw account token.
+//
+// REMOTE_ADDR only — X-Forwarded-For is client-supplied, so trusting it would
+// let an attacker reset their own counter by rotating a header.
+
+function rateKey($parts) {
+    return substr(hash('sha256', implode('|', $parts)), 0, 32);
+}
+
+function clientIp() {
+    return $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+}
+
+// Run $fn against the counter store under an exclusive lock and persist the result.
+function rateWith(callable $fn) {
+    global $RATE_FILE;
+    $dir = dirname($RATE_FILE);
+    if (!is_dir($dir)) mkdir($dir, 0755, true);
+
+    $fp = fopen($RATE_FILE, 'c+');
+    if (!$fp) return $fn([]); // storage unavailable — fail open, never lock users out
+    flock($fp, LOCK_EX);
+    $raw = stream_get_contents($fp);
+    $store = json_decode($raw === false ? '' : $raw, true);
+    if (!is_array($store)) $store = [];
+
+    // Prune expired entries on every touch — this is the garbage collection
+    $now = time();
+    foreach ($store as $k => $entry) {
+        if (!is_array($entry) || !isset($entry['exp']) || $entry['exp'] <= $now) {
+            unset($store[$k]);
+        }
+    }
+
+    $result = $fn($store);
+
+    $json = json_encode($store);
+    if ($json !== false) {
+        ftruncate($fp, 0);
+        rewind($fp);
+        fwrite($fp, $json);
+        fflush($fp);
+    }
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $result;
+}
+
+// True when $key has already used up its allowance.
+function rateBlocked($key, $max) {
+    return rateWith(function (&$store) use ($key, $max) {
+        return isset($store[$key]) && ($store[$key]['n'] ?? 0) >= $max;
+    });
+}
+
+// Record one failed attempt against $key.
+function rateHit($key, $window) {
+    rateWith(function (&$store) use ($key, $window) {
+        $now = time();
+        if (!isset($store[$key])) {
+            $store[$key] = ['n' => 0, 'exp' => $now + $window];
+        }
+        $store[$key]['n']++;
+        return null;
+    });
+}
+
+// Wipe a counter after the attempt it guards succeeds.
+function rateClear($key) {
+    rateWith(function (&$store) use ($key) {
+        unset($store[$key]);
+        return null;
+    });
+}
+
 // --- ROUTES ---
 
 switch ($action) {
@@ -117,6 +206,11 @@ switch ($action) {
     // Register a new user
     case 'register':
         if ($method !== 'POST') respond(['error' => 'POST required'], 405);
+
+        $regKey = rateKey(['register', clientIp()]);
+        if (rateBlocked($regKey, $REGISTER_MAX_PER_IP)) {
+            respond(['error' => 'Too many accounts created. Try again later.'], 429);
+        }
 
         $input = json_decode(file_get_contents('php://input'), true);
         if (!is_array($input)) {
@@ -150,6 +244,10 @@ switch ($action) {
             respond(['error' => 'Failed to create user'], 500);
         }
 
+        // Count successful signups too — the disk-fill risk is the files
+        // themselves, not failed attempts.
+        rateHit($regKey, $REGISTER_WINDOW);
+
         setTokenCookie($token);
         respond(['token' => $token, 'name' => $name]);
         break;
@@ -172,14 +270,32 @@ switch ($action) {
             respond(['error' => 'Invalid token'], 400);
         }
 
+        // Two counters: per-token stops guessing one account's PIN, per-IP
+        // stops the same attacker working through many tokens. Checked before
+        // the user lookup so a blocked caller learns nothing about which
+        // tokens exist.
+        $tokenKey = rateKey(['login', $token]);
+        $ipKey = rateKey(['login-ip', clientIp()]);
+        if (rateBlocked($tokenKey, $LOGIN_MAX_PER_TOKEN) || rateBlocked($ipKey, $LOGIN_MAX_PER_IP)) {
+            respond(['error' => 'Too many attempts. Try again in 15 minutes.'], 429);
+        }
+
         $user = readUser($token);
-        if (!$user) {
+        if (!$user || !isset($user['pin_hash']) || !is_string($user['pin_hash'])) {
+            rateHit($tokenKey, $LOGIN_WINDOW);
+            rateHit($ipKey, $LOGIN_WINDOW);
             respond(['error' => 'User not found'], 404);
         }
 
         if (!password_verify($pin, $user['pin_hash'])) {
+            rateHit($tokenKey, $LOGIN_WINDOW);
+            rateHit($ipKey, $LOGIN_WINDOW);
             respond(['error' => 'Wrong PIN'], 403);
         }
+
+        // Correct PIN clears the token counter, so a typo streak costs the
+        // real owner nothing once they get in.
+        rateClear($tokenKey);
 
         setTokenCookie($token);
         respond(['name' => $user['name']]);

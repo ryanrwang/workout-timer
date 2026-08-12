@@ -44,7 +44,9 @@ Vanilla JS/CSS/HTML workout routine manager with timer, drag-and-drop, and optio
 - **Keep single-file architecture** — all JS lives in `script.js`, all CSS in `style.css`. Do not split into modules.
 - **localStorage keys are API** — changing key names (`workoutTimerData`, `workoutProgress_{id}`, `syncToken`, `syncName`, `workoutAudioMuted`) breaks existing users' data.
 - **`api.php` auth flow**: cookie → Bearer header → query param (for sendBeacon). All three paths must work.
-- **CSS variables define the theme** — all colors use custom properties at `:root`. Never use hardcoded color values.
+- **Login/register are throttled** — counters live in `data/ratelimit.json` (gitignored, deploy-excluded, blocked by `data/.htaccess`), keyed by salted hash so no raw IP or token is stored. 5 wrong PINs per token or 20 per IP in 15 min; a correct PIN clears the token counter. Keys come from `REMOTE_ADDR` only — `X-Forwarded-For` is client-supplied and would let an attacker reset their own counter.
+- **CSS variables define the theme** — all colors use custom properties at `:root`. Never use hardcoded color values. Translucent tints use the `-rgb` triplet twins (`rgba(var(--primary-rgb), 0.15)`) because `rgba()` can't take a hex custom property; keep each triplet in sync with its hex. The one unavoidable exception is the `<select>` caret fill, which lives inside a `data:` URI that `var()` can't reach.
+- **Modals open and close via `openModal()` / `closeModal()`** — never `classList` directly. They own Escape-to-close, the Tab focus trap, and focus return. Visibility is still the `hidden` class, which the workout-view edit flow observes.
 - **Backward compat**: `globalRest` on groups migrates to per-exercise `betweenRest`. Don't remove migration code. History entries written before `durationSec` existed only carry the formatted `duration` string — readers must handle both.
 - **Ids come from `uid()`** — not `Date.now().toString()`, which collides within a millisecond. Group ids are localStorage keys, hash-route segments, and history foreign keys.
 

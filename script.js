@@ -208,7 +208,7 @@ window.addEventListener('hashchange', () => {
             clearInterval(workoutTimerInterval);
             STATE.activeWorkout = null;
         }
-        exerciseModal.classList.add('hidden');
+        closeModal(exerciseModal);
         switchView('home', true);
         renderHome();
     } else {
@@ -436,6 +436,99 @@ function escapeHtml(value) {
         .replace(/'/g, '&#39;');
 }
 
+// --- SHARED: MODAL BEHAVIOUR ---
+// Every dialog opens and closes through these so keyboard handling lives in
+// one place: Escape closes, Tab stays inside the dialog instead of walking
+// into the page behind it, and closing returns focus to whatever opened it.
+// Visibility is still the `hidden` class — the workout-view edit flow watches
+// exercise-modal for exactly that class change.
+
+const _modalStack = [];
+
+// A node is only reachable if it actually renders a box. getClientRects()
+// beats offsetParent here because it is also correct for position:fixed.
+function isVisible(node) {
+    return !!node && typeof node.getClientRects === 'function' && node.getClientRects().length > 0;
+}
+
+function focusablesIn(el) {
+    const sel = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    // Filters out anything inside a .hidden branch, e.g. the Delete button on
+    // the exercise modal in "Add" mode
+    return Array.from(el.querySelectorAll(sel)).filter(isVisible);
+}
+
+function openModal(el) {
+    if (!el || !el.classList.contains('hidden')) return;
+    const returnTo = document.activeElement;
+    el.classList.remove('hidden');
+    _modalStack.push({ el, returnTo });
+    const targets = focusablesIn(el);
+    if (targets.length) {
+        targets[0].focus();
+    } else {
+        el.setAttribute('tabindex', '-1');
+        el.focus();
+    }
+}
+
+function closeModal(el) {
+    if (!el || el.classList.contains('hidden')) return;
+    el.classList.add('hidden');
+    const idx = _modalStack.findIndex(m => m.el === el);
+    if (idx === -1) return;
+    const [entry] = _modalStack.splice(idx, 1);
+    // Restore focus to whatever opened the dialog. Two ways that can fail: the
+    // trigger was removed (deleting an exercise destroys its card) or it is no
+    // longer rendered (most of these open from the settings menu, which closes
+    // behind the dialog) — focus() is a no-op on a display:none element.
+    if (entry.returnTo && document.contains(entry.returnTo) && isVisible(entry.returnTo) && entry.returnTo.focus) {
+        entry.returnTo.focus();
+    }
+    // Focus can still be sitting on a control inside the dialog we just hid, or
+    // have dropped to <body>. Either way, park it somewhere real and visible.
+    if (el.contains(document.activeElement) || document.activeElement === document.body || !document.activeElement) {
+        const fallback = document.getElementById('settings-btn');
+        if (fallback) fallback.focus();
+    }
+}
+
+function isModalOpen() {
+    return _modalStack.length > 0;
+}
+
+document.addEventListener('keydown', (e) => {
+    if (!_modalStack.length) return;
+    const top = _modalStack[_modalStack.length - 1].el;
+
+    if (e.key === 'Escape') {
+        e.preventDefault();
+        closeModal(top);
+        // The exercise modal doubles as a hash route; keep the URL in step
+        if (top === exerciseModal && STATE.editingGroupId) {
+            updateHash('edit/' + STATE.editingGroupId);
+        }
+        return;
+    }
+
+    if (e.key !== 'Tab') return;
+    const targets = focusablesIn(top);
+    if (!targets.length) { e.preventDefault(); return; }
+    const first = targets[0];
+    const last = targets[targets.length - 1];
+    // Wrap at both ends, and pull focus back in if it escaped entirely
+    if (!top.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+    }
+});
+
 // --- SHARED: PROGRESS PILLS ---
 
 function buildProgressPillsHtml(group, activeExIndex, completedSetsData) {
@@ -642,7 +735,7 @@ document.getElementById('app-title').addEventListener('click', () => {
         clearInterval(workoutTimerInterval);
         STATE.activeWorkout = null;
     }
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     switchView('home');
     renderHome();
 });
@@ -985,7 +1078,7 @@ window.openExerciseModal = (index = -1, skipHash) => {
         exInputs.betweenRest.value = 120;
     }
 
-    exerciseModal.classList.remove('hidden');
+    openModal(exerciseModal);
 };
 
 addExerciseBtn.addEventListener('click', () => openExerciseModal(-1));
@@ -1028,7 +1121,7 @@ saveExModalBtn.addEventListener('click', () => {
         fetchLinkMetadata(link, targetIndex);
     }
 
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     renderEditExercises();
     persistCurrentGroup(); // AUTO-SAVE on add/update
     if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
@@ -1037,7 +1130,7 @@ saveExModalBtn.addEventListener('click', () => {
 deleteExModalBtn.addEventListener('click', () => {
     if (editingExerciseIndex > -1) {
         tempExercises.splice(editingExerciseIndex, 1);
-        exerciseModal.classList.add('hidden');
+        closeModal(exerciseModal);
         renderEditExercises();
         persistCurrentGroup(); // AUTO-SAVE on delete
         if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
@@ -1045,7 +1138,7 @@ deleteExModalBtn.addEventListener('click', () => {
 });
 
 cancelExModalBtn.addEventListener('click', () => {
-    exerciseModal.classList.add('hidden');
+    closeModal(exerciseModal);
     // Restore hash to edit view
     if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
 });
@@ -1053,7 +1146,7 @@ cancelExModalBtn.addEventListener('click', () => {
 // Click outside modal content to close (without saving)
 exerciseModal.addEventListener('click', (e) => {
     if (e.target === exerciseModal) {
-        exerciseModal.classList.add('hidden');
+        closeModal(exerciseModal);
         if (STATE.editingGroupId) updateHash('edit/' + STATE.editingGroupId);
     }
 });
@@ -1714,6 +1807,9 @@ document.addEventListener('keydown', (e) => {
     // Don't intercept when typing in inputs, textareas, or selects
     const tag = document.activeElement?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    // Nor when a dialog is open over the workout view — Space there belongs to
+    // whichever button has focus, not to the set timer behind it
+    if (isModalOpen()) return;
     // Only trigger during an active workout on the workout view
     if (!STATE.activeWorkout || views.workout.classList.contains('hidden')) return;
     e.preventDefault();
@@ -2041,10 +2137,19 @@ document.getElementById('reset-all-btn').addEventListener('click', (e) => {
 
 // --- BACKUP LOGIC ---
 
-backupBtn.addEventListener('click', () => backupModal.classList.remove('hidden'));
-closeBackupBtn.addEventListener('click', () => backupModal.classList.add('hidden'));
+backupBtn.addEventListener('click', () => openModal(backupModal));
+
+// The Import control is a <label> pointing at a hidden file input, so a click
+// works but Enter/Space did nothing. With tabindex it can be reached; wire the
+// keys a real button would respond to.
+document.querySelector('label[for="import-file"]').addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    importFile.click();
+});
+closeBackupBtn.addEventListener('click', () => closeModal(backupModal));
 backupModal.addEventListener('click', (e) => {
-    if (e.target === backupModal) backupModal.classList.add('hidden');
+    if (e.target === backupModal) closeModal(backupModal);
 });
 
 exportBtn.addEventListener('click', () => {
@@ -2122,7 +2227,7 @@ importFile.addEventListener('change', (e) => {
 
                 saveData();
                 renderHome();
-                backupModal.classList.add('hidden');
+                closeModal(backupModal);
                 alert('Data loaded successfully!');
             } else {
                 alert('Invalid file format');
@@ -2252,20 +2357,20 @@ window.openHistoryForWorkout = (groupId, groupName) => {
     historyFilterValue = groupName;
     historyFilterLabel.textContent = groupName;
     renderHistory();
-    historyModal.classList.remove('hidden');
+    openModal(historyModal);
 };
 
 viewHistoryBtn.addEventListener('click', () => {
     historyFilterValue = 'all';
     historyFilterLabel.textContent = 'All Workouts';
     renderHistory();
-    historyModal.classList.remove('hidden');
+    openModal(historyModal);
 });
 
-closeHistoryBtn.addEventListener('click', () => historyModal.classList.add('hidden'));
+closeHistoryBtn.addEventListener('click', () => closeModal(historyModal));
 
 historyModal.addEventListener('click', (e) => {
-    if (e.target === historyModal) historyModal.classList.add('hidden');
+    if (e.target === historyModal) closeModal(historyModal);
 });
 
 clearHistoryBtn.addEventListener('click', () => {
@@ -2415,13 +2520,13 @@ document.getElementById('archive-select-all').addEventListener('change', (e) => 
 
 viewArchiveBtn.addEventListener('click', () => {
     renderArchive();
-    archiveModal.classList.remove('hidden');
+    openModal(archiveModal);
 });
 
-closeArchiveBtn.addEventListener('click', () => archiveModal.classList.add('hidden'));
+closeArchiveBtn.addEventListener('click', () => closeModal(archiveModal));
 
 archiveModal.addEventListener('click', (e) => {
-    if (e.target === archiveModal) archiveModal.classList.add('hidden');
+    if (e.target === archiveModal) closeModal(archiveModal);
 });
 
 // --- CLOUD SYNC LOGIC ---
@@ -2677,7 +2782,7 @@ async function checkSyncAuth() {
         window.history.replaceState({}, '', cleanUrl);
 
         // Show modal with token pre-filled for PIN entry
-        syncModal.classList.remove('hidden');
+        openModal(syncModal);
         document.getElementById('sync-token-input').value = urlToken;
         updateSyncUI();
         return;
@@ -2725,12 +2830,12 @@ document.getElementById('sync-btn').addEventListener('click', (e) => {
     settingsMenu.classList.add('hidden');
     updateSyncUI();
     syncError.classList.add('hidden');
-    syncModal.classList.remove('hidden');
+    openModal(syncModal);
 });
 
-document.getElementById('close-sync').addEventListener('click', () => syncModal.classList.add('hidden'));
+document.getElementById('close-sync').addEventListener('click', () => closeModal(syncModal));
 syncModal.addEventListener('click', (e) => {
-    if (e.target === syncModal) syncModal.classList.add('hidden');
+    if (e.target === syncModal) closeModal(syncModal);
 });
 
 // Register
@@ -2845,7 +2950,7 @@ document.getElementById('sync-logout-btn').addEventListener('click', async () =>
 syncIndicator.addEventListener('click', () => {
     updateSyncUI();
     syncError.classList.add('hidden');
-    syncModal.classList.remove('hidden');
+    openModal(syncModal);
 });
 
 // --- COLLAPSIBLE WORKOUT HEADER (mobile) with text FLIP ---
