@@ -1175,7 +1175,12 @@ function buildProgressPillsHtml(group, activeExIndex, completedSetsData) {
 // --- NAVIGATION ---
 
 function switchView(viewName, skipHash) {
-    Object.values(views).forEach(el => el.classList.add('hidden'));
+    // Null-tolerant: index.html and script.js are separate files on a plain FTP
+    // deploy, so a browser can briefly hold a cached copy of one and not the
+    // other. A missing section should cost that section, not throw here and
+    // take navigation down with it.
+    Object.values(views).forEach(el => { if (el) el.classList.add('hidden'); });
+    if (!views[viewName]) return;
     views[viewName].classList.remove('hidden');
 
     if (!skipHash && viewName === 'home') {
@@ -3774,6 +3779,7 @@ const STATS = {
 };
 
 function openStats(skipHash) {
+    if (!views.stats) return; // markup not present (see switchView)
     // Mirrors the app-title handler: leaving a workout running would keep a
     // 100ms interval alive behind this view, and a rest could chime here.
     // Progress is persisted continuously, so nothing is lost by stopping.
@@ -4333,6 +4339,10 @@ function saveSessionEdits() {
 }
 
 // --- wiring ---
+// Guarded as a block: every listener below targets markup added alongside this
+// code, and an unguarded getElementById(...).addEventListener on a stale cached
+// index.html would throw at load and stop the rest of script.js running.
+if (views.stats && sessionModal) {
 
 document.getElementById('view-stats-btn').addEventListener('click', (e) => {
     e.stopPropagation();
@@ -4399,6 +4409,8 @@ document.getElementById('delete-session-btn').addEventListener('click', () => {
     STATS.editingId = null;
     renderStats();
 });
+
+} // end stats wiring guard
 
 // Start
 init();
