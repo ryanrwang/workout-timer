@@ -2031,6 +2031,396 @@ main { flex: 1; }
     to { transform: rotate(360deg); }
 }
 
+/* Sync failed in a way the user needs to act on — a silent console warning
+   would leave them believing their data is backed up when it isn't. */
+.sync-indicator.sync-problem {
+    color: var(--danger);
+}
+
+/* ---------- STATS VIEW ---------- */
+
+.stats-tiles {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 10px;
+}
+
+.stats-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 14px 16px;
+    background: var(--card-bg);
+    border: var(--glass-border);
+    border-radius: 16px;
+}
+
+.stats-tile-label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+}
+
+.stats-tile-value {
+    font-size: 1.25rem;
+    font-weight: 800;
+    color: var(--text-main);
+}
+
+.stats-tile-sub {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.stats-panel {
+    padding: 16px;
+}
+
+.stats-panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+
+.stats-panel-head h3 {
+    font-size: 0.95rem;
+    margin: 0;
+}
+
+.stats-note {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    margin: 0 0 8px;
+}
+
+/* Charts scroll inside their own box rather than making the page scroll */
+.stats-chart {
+    overflow-x: auto;
+}
+
+.chart-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+#stats-heatmap .chart-svg {
+    min-width: 420px;
+}
+
+#stats-weekly .chart-svg,
+#stats-exercise-chart .chart-svg {
+    min-width: 300px;
+}
+
+.chart-label {
+    fill: var(--text-muted);
+    font-size: 8px;
+    font-family: var(--font-main);
+}
+
+.chart-axis {
+    stroke: rgba(var(--surface-rgb), 0.15);
+    stroke-width: 1;
+}
+
+/* Five steps from "trained a little" to "hardest day on record" */
+.hm-cell { fill: rgba(var(--surface-rgb), 0.06); }
+.hm-l1 { fill: rgba(var(--primary-rgb), 0.25); }
+.hm-l2 { fill: rgba(var(--primary-rgb), 0.45); }
+.hm-l3 { fill: rgba(var(--primary-rgb), 0.7); }
+.hm-l4 { fill: var(--primary); }
+
+.chart-bar { fill: rgba(var(--primary-rgb), 0.65); }
+.chart-bar.empty { fill: rgba(var(--surface-rgb), 0.12); }
+.chart-bar.faint { fill: rgba(var(--primary-rgb), 0.16); }
+
+.chart-line {
+    stroke: var(--primary);
+    stroke-width: 2;
+    stroke-linejoin: round;
+    stroke-linecap: round;
+}
+
+.chart-dot {
+    fill: var(--primary);
+    stroke: var(--bg-color);
+    stroke-width: 1.5;
+}
+
+#stats-exercise-select {
+    max-width: 60%;
+}
+
+.stats-seg {
+    display: flex;
+    gap: 2px;
+    background: rgba(var(--surface-rgb), 0.06);
+    border-radius: 10px;
+    padding: 2px;
+}
+
+.stats-seg-btn {
+    background: none;
+    border: none;
+    color: var(--text-muted);
+    font-family: var(--font-main);
+    font-size: 0.75rem;
+    padding: 5px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+}
+
+.stats-seg-btn.active {
+    background: rgba(var(--primary-rgb), 0.15);
+    color: var(--primary);
+}
+
+.stats-check {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    cursor: pointer;
+}
+
+/* ---------- Timeline ---------- */
+
+.stats-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.session-row {
+    background: rgba(var(--surface-rgb), 0.04);
+    border: var(--glass-border);
+    border-radius: 12px;
+    overflow: hidden;
+}
+
+.session-row.is-partial {
+    border-left: 2px solid rgba(var(--rest-color-rgb), 0.5);
+}
+
+.session-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    cursor: pointer;
+}
+
+.session-head:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: -2px;
+}
+
+.session-head-main {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+}
+
+.session-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.session-when,
+.session-facts {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+}
+
+.session-head-side {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+}
+
+.session-badge {
+    font-size: 0.68rem;
+    padding: 2px 7px;
+    border-radius: 20px;
+    background: rgba(var(--rest-color-rgb), 0.15);
+    color: var(--rest-color);
+    white-space: nowrap;
+}
+
+.session-chevron {
+    font-size: 20px;
+    color: var(--text-muted);
+    transition: transform 0.2s ease;
+}
+
+.session-row.open .session-chevron {
+    transform: rotate(180deg);
+}
+
+.session-detail {
+    padding: 0 14px 14px;
+    border-top: var(--glass-border);
+    padding-top: 12px;
+}
+
+.session-detail.hidden {
+    display: none;
+}
+
+.session-ex {
+    padding: 8px 0;
+    border-bottom: 1px solid rgba(var(--surface-rgb), 0.06);
+}
+
+.session-ex:last-of-type {
+    border-bottom: none;
+}
+
+.session-ex-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+}
+
+.session-ex-name {
+    font-size: 0.88rem;
+    font-weight: 600;
+}
+
+.session-ex-meta {
+    font-size: 0.76rem;
+    color: var(--text-muted);
+}
+
+.session-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.chip {
+    font-size: 0.7rem;
+    padding: 3px 7px;
+    border-radius: 6px;
+    min-width: 30px;
+    text-align: center;
+}
+
+.chip-set {
+    background: rgba(var(--primary-rgb), 0.15);
+    color: var(--primary);
+}
+
+.chip-rest {
+    background: rgba(var(--rest-color-rgb), 0.12);
+    color: var(--rest-color);
+}
+
+.chip-rest.after {
+    background: rgba(var(--rest-accent-rgb), 0.16);
+    color: var(--rest-accent);
+}
+
+.chip-skip {
+    background: rgba(var(--surface-rgb), 0.06);
+    color: var(--text-muted);
+}
+
+.session-detail-actions {
+    margin-top: 12px;
+}
+
+/* ---------- Session editor ---------- */
+
+.session-edit-body {
+    max-height: 60vh;
+    overflow-y: auto;
+    margin-bottom: 12px;
+}
+
+.sess-meta {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.sess-meta label,
+.sess-ex-load label,
+.sess-set {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.sess-meta span,
+.sess-ex-load span,
+.sess-set span {
+    font-size: 0.72rem;
+    color: var(--text-muted);
+}
+
+.sess-ex {
+    padding: 12px 0;
+    border-top: 1px solid rgba(var(--surface-rgb), 0.08);
+}
+
+.sess-ex-top {
+    display: flex;
+    gap: 12px;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.sess-ex-name {
+    flex: 1 1 160px;
+    min-width: 0;
+}
+
+.sess-ex-load {
+    display: flex;
+    gap: 8px;
+}
+
+.sess-ex-load input {
+    width: 80px;
+}
+
+.sess-sets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.sess-set input {
+    width: 66px;
+    text-align: center;
+}
+
+.sess-set.rest span {
+    color: var(--rest-color);
+}
+
+@media (max-width: 600px) {
+    .stats-tile-value { font-size: 1.1rem; }
+    .session-facts { display: none; }
+    .stats-panel { padding: 12px; }
+}
+
 /* Respect the OS reduced-motion preference: neutralize the continuous
    animations (set-border-spin, idlePulse, btnPulse, sync spin, rw-spin)
    and snap transitions. */
