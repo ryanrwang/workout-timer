@@ -3,6 +3,10 @@ const STATE = {
     groups: [],
     archived: [],
     history: [],
+    // Committed workout records. Append-mostly, uniquely id'd, permanent, and
+    // synced on their own channel — see the SESSION LOG section below.
+    sessions: [],
+    deletedSessions: [],
     editingGroupId: null,
     activeWorkout: null,
     // Epoch ms of the last local mutation. Sync compares this against the
@@ -22,6 +26,10 @@ function uid() {
 // leftover from an abandoned session, not a workout still in progress.
 const MAX_SESSION_MS = 12 * 60 * 60 * 1000;
 
+// Mirrors $MAX_PAYLOAD_BYTES in api.php. Checked before sending so an
+// oversized payload reports itself rather than dying as a silent 413.
+const MAX_SYNC_BYTES = 1048576;
+
 const SYNC = {
     token: null,
     name: null,
@@ -35,7 +43,8 @@ const SYNC = {
 const views = {
     home: document.getElementById('view-home'),
     edit: document.getElementById('view-edit'),
-    workout: document.getElementById('view-workout')
+    workout: document.getElementById('view-workout'),
+    stats: document.getElementById('view-stats')
 };
 
 // Home View
@@ -108,6 +117,11 @@ const syncError = document.getElementById('sync-error');
 
 function init() {
     loadData();
+    loadSessionLog();
+    migrateSessionLog();
+    // A workout abandoned by closing the tab leaves a snapshot behind and
+    // nothing else. Catch those before they're overwritten by the next run.
+    sweepStaleProgress();
     renderHome();
     checkSyncAuth().then(() => restoreFromHash());
 }
@@ -117,17 +131,42 @@ function init() {
 // visibilitychange->hidden are the events that actually fire on close.
 function flushPendingSync() {
     if (!SYNC.enabled) return;
-    if (!SYNC._dirty && !SYNC._saveTimeout && !SYNC._inFlight) return;
-    clearTimeout(SYNC._saveTimeout);
-    SYNC._saveTimeout = null;
-    SYNC._dirty = false;
-    SYNC._inFlight = false;
-    const payload = JSON.stringify(buildSyncPayload());
+
     // sendBeacon can't set headers, so pass token as query param
-    const url = SYNC.token
-        ? 'api.php?action=save&token=' + encodeURIComponent(SYNC.token)
-        : 'api.php?action=save';
-    navigator.sendBeacon(url, payload);
+    const beaconUrl = (action) => SYNC.token
+        ? 'api.php?action=' + action + '&token=' + encodeURIComponent(SYNC.token)
+        : 'api.php?action=' + action;
+
+    // Browsers cap the total bytes queued for beacons (Chrome: 64 KB) and
+    // return false when refused. Ignoring that return value is how a flush
+    // fails silently and a finished workout is lost — report it instead. The
+    // session log is deliberately NOT part of this payload, which is what
+    // keeps it comfortably under the ceiling however long you train.
+    if (SYNC._dirty || SYNC._saveTimeout || SYNC._inFlight) {
+        clearTimeout(SYNC._saveTimeout);
+        SYNC._saveTimeout = null;
+        SYNC._dirty = false;
+        SYNC._inFlight = false;
+        const payload = JSON.stringify(buildSyncPayload());
+        if (!navigator.sendBeacon(beaconUrl('save'), payload)) {
+            SYNC._dirty = true; // retry on next change rather than dropping it
+            console.warn('Sync flush refused by the browser (payload ' + payload.length + ' bytes) — changes kept for the next save.');
+        }
+    }
+
+    // Sessions ride their own endpoint and only carry what changed, so this
+    // stays a few hundred bytes even after years of training.
+    if (_pendingSessions.size || _pendingDeleted.size) {
+        clearTimeout(SESSION_SYNC.timeout);
+        SESSION_SYNC.timeout = null;
+        const push = JSON.stringify(buildSessionPush());
+        // Pending ids are only cleared on a confirmed response, and a beacon
+        // has none — so leave them set. The merge is keyed by id and skips
+        // anything not strictly newer, making a duplicate push a no-op.
+        if (!navigator.sendBeacon(beaconUrl('sessions'), push)) {
+            console.warn('Session flush refused by the browser — will retry on next sync.');
+        }
+    }
 }
 
 window.addEventListener('beforeunload', flushPendingSync);
@@ -177,6 +216,11 @@ function restoreFromHash() {
                 }
             }
         }
+    } else if (parts[0] === 'stats') {
+        // Must flip `restored`, or the fallback below strips the hash and a
+        // reload or a shared link lands on home instead
+        restored = true;
+        openStats(true);
     } else if (parts[0] === 'workout' && parts[1]) {
         const groupId = parts[1];
         const group = STATE.groups.find(g => g.id === groupId);
@@ -249,14 +293,21 @@ function loadData() {
     }
 }
 
-function saveData() {
-    STATE.updatedAt = Date.now();
+// Write the blob as it stands, leaving updatedAt alone. Bookkeeping writes use
+// this directly: marking local as newer when nothing the user did changed
+// would make the next startup pull push this copy over a newer one elsewhere.
+function persistData() {
     safeSetItem('workoutTimerData', JSON.stringify({
         groups: STATE.groups,
         archived: STATE.archived,
         history: STATE.history,
         updatedAt: STATE.updatedAt
     }));
+}
+
+function saveData() {
+    STATE.updatedAt = Date.now();
+    persistData();
     debouncedSyncSave();
 }
 
@@ -264,19 +315,22 @@ function saveData() {
 // progress writers, which change synced state but not the main data blob.
 function touchUpdatedAt() {
     STATE.updatedAt = Date.now();
-    safeSetItem('workoutTimerData', JSON.stringify({
-        groups: STATE.groups,
-        archived: STATE.archived,
-        history: STATE.history,
-        updatedAt: STATE.updatedAt
-    }));
+    persistData();
 }
 
 function saveWorkoutProgress() {
     if (!STATE.activeWorkout) return;
-    const { group, exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations } = STATE.activeWorkout;
+    const { group, exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations, sessionId } = STATE.activeWorkout;
+    // The baseline only ever falls: undoing a set (Reset Set, Back) lowers the
+    // bar this run has to clear, so redoing that work still counts as a session.
+    const doneNow = completedSets.reduce((n, a) => n + (a ? a.length : 0), 0);
+    STATE.activeWorkout.baselineSets = Math.min(STATE.activeWorkout.baselineSets || 0, doneNow);
     safeSetItem('workoutProgress_' + group.id, JSON.stringify({
         exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations,
+        // Carried through so a write while the workout is still live can't drop
+        // the commit marker and cause the session to be logged a second time
+        sessionId: sessionId || null,
+        baselineSets: STATE.activeWorkout.baselineSets,
         timestamp: Date.now()
     }));
     touchUpdatedAt();
@@ -359,7 +413,12 @@ function reconcileProgress(group, saved) {
         completedSets, completedRests,
         completedSetDurations, completedRestDurations,
         startedAt: typeof src.startedAt === 'number' ? src.startedAt : null,
-        timestamp: typeof src.timestamp === 'number' ? src.timestamp : null
+        timestamp: typeof src.timestamp === 'number' ? src.timestamp : null,
+        // Set once this snapshot has been committed to the session log. Must
+        // survive reconciliation, or a committed workout gets logged twice.
+        sessionId: typeof src.sessionId === 'string' ? src.sessionId : null,
+        // Sets this run inherited rather than performed — see startWorkout
+        baselineSets: typeof src.baselineSets === 'number' ? src.baselineSets : 0
     };
 }
 
@@ -378,6 +437,531 @@ function isRoutineComplete(group, progress) {
         const totalSets = parseInt(ex.sets) || 3;
         return (progress.completedSets[i] || []).length >= totalSets;
     });
+}
+
+// --- SESSION LOG ---
+//
+// The permanent record of workouts actually performed. `workoutTimerData`
+// holds what you PLAN to do (routines are edited freely, so they can't be
+// trusted to say what you lifted last March) and `workoutProgress_{id}` holds
+// what you are doing RIGHT NOW (one mutable slot per routine, overwritten by
+// the next session). Neither survives as history, which is what this is for.
+//
+// Every value here is a SNAPSHOT taken at commit time. Renaming a routine or
+// changing a weight afterwards cannot rewrite what the log says you did.
+//
+// Lives in its own localStorage key, and syncs on its own endpoint, for two
+// reasons: `saveData()` runs on every keystroke of the routine-name input, so
+// the log must stay off that path; and the whole-blob sync would re-upload
+// every workout ever recorded on each save, quickly exceeding the ~64 KB
+// ceiling the close-the-tab flush depends on.
+
+const SESSION_LOG_KEY = 'workoutSessions';
+const SESSION_LOG_VERSION = 1;
+const LB_PER_KG = 2.20462;
+
+// Top-level keys this build doesn't recognise are preserved on write, so a
+// device running an older build can't silently drop a field a newer one added.
+let _sessionLogExtra = {};
+// Highest server-assigned _seq this device has seen. The server owns this
+// counter, so incremental pulls never depend on two devices' clocks agreeing.
+let _sessionSeq = 0;
+let _sessionsMigrated = false;
+// Ids awaiting a successful push. Persisted, so closing the tab mid-sync
+// doesn't strand a workout on this device.
+let _pendingSessions = new Set();
+let _pendingDeleted = new Set();
+
+// A scalar means "the same for every set"; an array means per-set values.
+// The app has no per-set weight/rep entry yet, but shipping this reader in v1
+// is what makes adding one a purely additive change — a consumer written
+// without it breaks on the first array it meets, and by then the records
+// already exist.
+function perSet(value, i) {
+    return Array.isArray(value) ? value[i] : value;
+}
+
+function loadSessionLog() {
+    const raw = localStorage.getItem(SESSION_LOG_KEY);
+    if (!raw) return;
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch (e) {
+        // Match loadData: start empty rather than bricking init, and don't
+        // delete — the next write overwrites it and the bad copy stays readable
+        console.warn('Corrupted workoutSessions, starting with an empty log:', e);
+        return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+    const { v, sessions, deleted, seq, migrated, pending, pendingDeleted, ...extra } = parsed;
+    _sessionLogExtra = extra;
+    STATE.sessions = Array.isArray(sessions) ? sessions.filter(s => s && typeof s.id === 'string') : [];
+    STATE.deletedSessions = Array.isArray(deleted) ? deleted.filter(t => t && typeof t.id === 'string') : [];
+    _sessionSeq = typeof seq === 'number' ? seq : 0;
+    _sessionsMigrated = migrated === true;
+    _pendingSessions = new Set(Array.isArray(pending) ? pending : []);
+    _pendingDeleted = new Set(Array.isArray(pendingDeleted) ? pendingDeleted : []);
+    sortSessions();
+}
+
+// Persist without queuing a sync — for applying what the server just sent back.
+function writeSessionLog() {
+    safeSetItem(SESSION_LOG_KEY, JSON.stringify({
+        ..._sessionLogExtra,
+        v: SESSION_LOG_VERSION,
+        seq: _sessionSeq,
+        migrated: _sessionsMigrated,
+        pending: [..._pendingSessions],
+        pendingDeleted: [..._pendingDeleted],
+        sessions: STATE.sessions,
+        deleted: STATE.deletedSessions
+    }));
+}
+
+function saveSessionLog() {
+    writeSessionLog();
+    debouncedSessionSync();
+}
+
+// Newest first. The timeline, the summary tiles and every chart read in this
+// order, so sorting on write means no consumer ever has to re-sort.
+function sortSessions() {
+    STATE.sessions.sort((a, b) => (b.end || 0) - (a.end || 0));
+}
+
+function hasAnyCompletedSets(progress) {
+    return !!progress && progress.completedSets.some(a => a && a.length > 0);
+}
+
+function countCompletedSets(progress) {
+    if (!progress) return 0;
+    return progress.completedSets.reduce((n, a) => n + (a ? a.length : 0), 0);
+}
+
+// Freeze the routine's exercises as they are right now, alongside what was
+// actually performed.
+//
+// Duration encoding, used everywhere below: null = the set/rest never
+// happened; 0 = it happened but wasn't timed (bulk "Complete Set", or the
+// card-menu Complete); a positive number = measured seconds. Consumers
+// counting work filter `!= null`; consumers averaging times filter `> 0`.
+function sessionExercisesFrom(group, progress) {
+    return group.exercises.map((ex, i) => {
+        const totalSets = parseInt(ex.sets) || 3;
+        const doneSets = progress.completedSets[i] || [];
+        const doneRests = progress.completedRests[i] || [];
+        const setDur = progress.completedSetDurations[i] || {};
+        const restDur = progress.completedRestDurations[i] || {};
+
+        const setSec = [];
+        for (let s = 1; s <= totalSets; s++) {
+            if (!doneSets.includes(s)) { setSec.push(null); continue; }
+            const d = setDur[s];
+            setSec.push(typeof d === 'number' && d > 0 ? Math.round(d) : 0);
+        }
+        const restSec = [];
+        for (let r = 1; r < totalSets; r++) {
+            if (!doneRests.includes(r)) { restSec.push(null); continue; }
+            const d = restDur[r];
+            restSec.push(typeof d === 'number' && d > 0 ? Math.round(d) : 0);
+        }
+        // The after-exercise rest is index -1 in progress; it gets its own
+        // field here rather than a magic index into the array.
+        let betweenRestSec = null;
+        if (doneRests.includes(-1)) {
+            const d = restDur[-1];
+            betweenRestSec = typeof d === 'number' && d > 0 ? Math.round(d) : 0;
+        }
+
+        return {
+            name: ex.name,
+            tool: ex.tool,
+            weight: ex.weight,
+            unit: ex.unit || 'lbs',
+            reps: ex.reps,
+            sets: totalSets,
+            rest: parseInt(ex.rest) || 0,
+            betweenRest: parseInt(ex.betweenRest) || 0,
+            setSec, restSec, betweenRestSec
+        };
+    });
+}
+
+// How deliberately a workout ended, weakest first. Used to stop a later
+// bookkeeping commit from overwriting a stronger outcome.
+const HOW_RANK = { auto: 0, migrated: 1, complete: 2, finish: 3 };
+
+// --- THE HANDOFF: live progress -> committed record ---
+//
+// This is the single seam between `workoutProgress_{id}` and the log. Commits
+// are an UPSERT keyed by a sessionId stamped back onto the snapshot, so every
+// path that can fire twice for one workout (finish then reset, resume then
+// finish) updates one record rather than logging the workout twice.
+function commitSession(group, how) {
+    if (!group || !Array.isArray(group.exercises) || group.exercises.length === 0) return null;
+    const progress = loadReconciledProgress(group);
+    if (!hasAnyCompletedSets(progress)) return null;
+
+    // Nothing was added on top of what this run inherited, so there is no
+    // workout here to record — see baselineSets in startWorkout.
+    if (countCompletedSets(progress) <= (Number(progress.baselineSets) || 0)) return null;
+
+    const existingId = progress.sessionId;
+    const prior = existingId ? STATE.sessions.find(s => s.id === existingId) : null;
+    // A hand-edited record is final. Re-committing from live progress would
+    // silently undo the correction the user just made.
+    if (prior && prior.edited) return prior;
+
+    const now = Date.now();
+    const session = {
+        id: prior ? prior.id : uid(),
+        // The session ended when the user stopped, not when we noticed
+        start: typeof progress.startedAt === 'number' ? progress.startedAt : null,
+        end: typeof progress.timestamp === 'number' ? progress.timestamp : now,
+        mod: now,
+        groupId: group.id,
+        name: group.name,
+        // Never downgrade how a workout ended. Resetting or reopening a
+        // finished routine re-commits its snapshot as 'auto' for bookkeeping,
+        // and that must not relabel a deliberate finish as unfinished — which
+        // would also hide it behind the untimed/unfinished filter.
+        how: (prior && HOW_RANK[prior.how] > (HOW_RANK[how] || 0)) ? prior.how : how,
+        ex: sessionExercisesFrom(group, progress)
+    };
+
+    upsertSession(session);
+    stampSessionId(group.id, session.id);
+    return session;
+}
+
+function upsertSession(session) {
+    const i = STATE.sessions.findIndex(s => s.id === session.id);
+    if (i > -1) STATE.sessions[i] = session; else STATE.sessions.push(session);
+    _pendingSessions.add(session.id);
+    sortSessions();
+    saveSessionLog();
+}
+
+// Record the commit on the live snapshot, so a later write of that same
+// snapshot updates this session instead of logging a second one. finishWorkout
+// calls saveWorkoutProgress() while the workout is still live, which rebuilds
+// the snapshot from STATE.activeWorkout — so the marker has to live there too
+// or the very next write drops it.
+function stampSessionId(groupId, sessionId) {
+    const raw = loadWorkoutProgress(groupId);
+    if (raw && typeof raw === 'object') {
+        raw.sessionId = sessionId;
+        safeSetItem('workoutProgress_' + groupId, JSON.stringify(raw));
+    }
+    if (STATE.activeWorkout && STATE.activeWorkout.group.id === groupId) {
+        STATE.activeWorkout.sessionId = sessionId;
+    }
+}
+
+function deleteSession(id) {
+    const i = STATE.sessions.findIndex(s => s.id === id);
+    if (i === -1) return false;
+    STATE.sessions.splice(i, 1);
+    // A tombstone, not just a removal: another device still holding this
+    // record would push it straight back on its next sync.
+    if (!STATE.deletedSessions.some(t => t.id === id)) {
+        STATE.deletedSessions.push({ id, at: Date.now() });
+        _pendingDeleted.add(id);
+    }
+    // Any snapshot still pointing here has to let go, or the next commit
+    // resurrects the record under the same id.
+    STATE.groups.concat(STATE.archived).forEach(g => {
+        const raw = loadWorkoutProgress(g.id);
+        if (raw && raw.sessionId === id) {
+            delete raw.sessionId;
+            safeSetItem('workoutProgress_' + g.id, JSON.stringify(raw));
+        }
+    });
+    saveSessionLog();
+    return true;
+}
+
+// Union by id; the higher `mod` wins a collision. Tombstones always win, so a
+// delete propagates instead of being undone by a device that hadn't heard.
+function mergeSessionLog(incomingSessions, incomingDeleted) {
+    const tombs = new Map(STATE.deletedSessions.map(t => [t.id, t]));
+    (incomingDeleted || []).forEach(t => {
+        if (!t || typeof t.id !== 'string') return;
+        if (!tombs.has(t.id)) tombs.set(t.id, { id: t.id, at: t.at || 0 });
+    });
+
+    const byId = new Map(STATE.sessions.map(s => [s.id, s]));
+    (incomingSessions || []).forEach(s => {
+        if (!s || typeof s.id !== 'string' || tombs.has(s.id)) return;
+        const mine = byId.get(s.id);
+        if (mine && (mine.mod || 0) >= (s.mod || 0)) return;
+        byId.set(s.id, s);
+    });
+
+    tombs.forEach((_, id) => byId.delete(id));
+    STATE.sessions = [...byId.values()];
+    STATE.deletedSessions = [...tombs.values()];
+    sortSessions();
+}
+
+// --- MIGRATION ---
+
+const MIGRATE_MATCH_MS = 5 * 60 * 1000;
+
+// Older history entries carry only a formatted string; durationSec came later.
+function parseDurationString(str) {
+    if (typeof str !== 'string') return 0;
+    const parts = str.split(':').map(n => parseInt(n, 10));
+    if (!parts.length || parts.some(n => !Number.isFinite(n))) return 0;
+    if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (parts.length === 2) return parts[0] * 60 + parts[1];
+    return parts[0];
+}
+
+function historyDurationSec(entry) {
+    if (entry && typeof entry.durationSec === 'number') return entry.durationSec;
+    return parseDurationString(entry && entry.duration);
+}
+
+// Runs once per device. Existing installs describe past workouts in two
+// half-complete places: STATE.history knows when it happened and how long it
+// took but not what was done, and workoutProgress_{id} knows which sets were
+// done but not how long it took. Where the two describe the same workout —
+// same routine, within minutes — they merge into one record better than either.
+//
+// Legacy history entries are NOT consumed. They keep rendering in the History
+// modal exactly as before; a matched one only gains a sessionId so the stats
+// timeline shows that workout once instead of twice.
+function migrateSessionLog() {
+    if (_sessionsMigrated) return;
+
+    STATE.groups.concat(STATE.archived).forEach(group => {
+        if (!Array.isArray(group.exercises) || group.exercises.length === 0) return;
+        const progress = loadReconciledProgress(group);
+        if (!progress || progress.sessionId || !hasAnyCompletedSets(progress)) return;
+        const end = progress.timestamp;
+        if (!end) return;
+
+        // Match on id where entries have one — the oldest entries predate it,
+        // and name alone breaks as soon as a routine is renamed.
+        const match = STATE.history.find(e => e && !e.sessionId
+            && (e.groupId ? e.groupId === group.id : e.groupName === group.name)
+            && Math.abs(new Date(e.date).getTime() - end) <= MIGRATE_MATCH_MS);
+
+        const durationSec = match ? historyDurationSec(match) : 0;
+        const session = {
+            id: uid(),
+            // The history entry contributes the one thing the snapshot lacks
+            start: durationSec > 0 ? end - durationSec * 1000 : null,
+            end: end,
+            mod: Date.now(),
+            groupId: group.id,
+            name: group.name,
+            how: 'migrated',
+            ex: sessionExercisesFrom(group, progress)
+        };
+        STATE.sessions.push(session);
+        _pendingSessions.add(session.id);
+        stampSessionId(group.id, session.id);
+        if (match) match.sessionId = session.id;
+    });
+
+    _sessionsMigrated = true;
+    sortSessions();
+    saveSessionLog();
+    // Persist the sessionId stamps WITHOUT bumping updatedAt: a migration is
+    // bookkeeping, not a user edit, and marking local as newer here would make
+    // the first startup pull push this device's copy over a genuinely newer
+    // one from another device.
+    persistData();
+}
+
+// A workout abandoned by closing the tab leaves a snapshot and nothing else.
+// Anything past the resume window can't still be in progress, so commit it
+// before the next run overwrites the only record of it.
+function sweepStaleProgress() {
+    const now = Date.now();
+    STATE.groups.concat(STATE.archived).forEach(group => {
+        if (!Array.isArray(group.exercises) || group.exercises.length === 0) return;
+        const progress = loadReconciledProgress(group);
+        if (!progress || progress.sessionId || !hasAnyCompletedSets(progress)) return;
+        const ended = progress.timestamp || progress.startedAt;
+        if (!ended || (now - ended) < MAX_SESSION_MS) return;
+        commitSession(group, 'auto');
+    });
+}
+
+// --- READ LAYER ---
+//
+// Everything the UI consumes goes through these two functions, so the record
+// shape has exactly two readers. Charts never touch a raw session — change the
+// schema and only this section needs revisiting.
+
+function convertWeight(value, from, to) {
+    if (from === to) return value;
+    return to === 'kg' ? value / LB_PER_KG : value * LB_PER_KG;
+}
+
+// Nothing derived is stored: totals recomputed on read can't drift from the
+// records they describe.
+function deriveSession(session) {
+    let workSec = 0, restSec = 0, setsDone = 0, targetSets = 0, reps = 0, timedSets = 0;
+    const volume = { lbs: 0, kg: 0 };
+
+    const exercises = (session.ex || []).map(ex => {
+        const unit = ex.unit === 'kg' ? 'kg' : 'lbs';
+        let exWork = 0, exRest = 0, exSets = 0, exReps = 0, exVol = 0, exTimed = 0, exMax = 0;
+
+        (ex.setSec || []).forEach((d, i) => {
+            if (d === null || d === undefined) return;
+            exSets++;
+            if (d > 0) { exWork += d; exTimed++; }
+            const r = Number(perSet(ex.reps, i)) || 0;
+            const w = Number(perSet(ex.weight, i)) || 0;
+            exReps += r;
+            exVol += w * r;
+            if (w > exMax) exMax = w;
+        });
+        (ex.restSec || []).forEach(d => { if (typeof d === 'number' && d > 0) exRest += d; });
+        if (typeof ex.betweenRestSec === 'number' && ex.betweenRestSec > 0) exRest += ex.betweenRestSec;
+
+        const exTargetSets = Number(ex.sets) || (ex.setSec || []).length;
+        workSec += exWork; restSec += exRest; setsDone += exSets;
+        targetSets += exTargetSets; reps += exReps; timedSets += exTimed;
+        volume[unit] += exVol;
+
+        return {
+            name: ex.name, tool: ex.tool, unit,
+            setsDone: exSets, targetSets: exTargetSets,
+            workSec: exWork, restSec: exRest, timedSets: exTimed,
+            volume: exVol, reps: exReps, maxWeight: exMax,
+            complete: exSets >= exTargetSets
+        };
+    });
+
+    const start = typeof session.start === 'number' ? session.start : null;
+    const end = typeof session.end === 'number' ? session.end : null;
+    // Wall-clock when we know it, otherwise the best floor available
+    const durationSec = (start && end && end > start)
+        ? Math.round((end - start) / 1000)
+        : (workSec + restSec);
+    // Time in neither a set nor a rest: setup, faffing, scrolling
+    const idleSec = Math.max(0, durationSec - workSec - restSec);
+
+    return {
+        id: session.id, start, end, how: session.how, name: session.name,
+        groupId: session.groupId, edited: !!session.edited,
+        durationSec, workSec, restSec, idleSec,
+        setsDone, targetSets, reps, volume, exercises,
+        timed: timedSets > 0,
+        complete: setsDone > 0 && setsDone >= targetSets
+    };
+}
+
+// Bucket derived sessions by a key function (day / week / month).
+function aggregateSessions(derived, keyFn) {
+    const buckets = new Map();
+    derived.forEach(d => {
+        if (!d.end) return;
+        const key = keyFn(new Date(d.end));
+        let b = buckets.get(key);
+        if (!b) {
+            b = { key, sessions: 0, durationSec: 0, workSec: 0, restSec: 0, setsDone: 0, reps: 0, volume: { lbs: 0, kg: 0 }, at: d.end };
+            buckets.set(key, b);
+        }
+        b.sessions++;
+        b.durationSec += d.durationSec;
+        b.workSec += d.workSec;
+        b.restSec += d.restSec;
+        b.setsDone += d.setsDone;
+        b.reps += d.reps;
+        b.volume.lbs += d.volume.lbs;
+        b.volume.kg += d.volume.kg;
+        if (d.end < b.at) b.at = d.end;
+    });
+    return buckets;
+}
+
+// Local calendar day, not UTC — "did I train on Tuesday" is a local question.
+function dayKey(date) {
+    return date.getFullYear() + '-'
+        + String(date.getMonth() + 1).padStart(2, '0') + '-'
+        + String(date.getDate()).padStart(2, '0');
+}
+
+function monthKey(date) {
+    return date.getFullYear() + '-' + String(date.getMonth() + 1).padStart(2, '0');
+}
+
+// --- SESSION SYNC ---
+// Push only what changed, pull only what's new. The main blob keeps its own
+// debounce; this one is separate so a routine edit doesn't drag the log along.
+
+const SESSION_SYNC = { timeout: null, inFlight: false };
+
+function debouncedSessionSync() {
+    if (!SYNC.enabled) return;
+    if (!_pendingSessions.size && !_pendingDeleted.size) return;
+    clearTimeout(SESSION_SYNC.timeout);
+    SESSION_SYNC.timeout = setTimeout(() => {
+        SESSION_SYNC.timeout = null;
+        syncSessions();
+    }, 800);
+}
+
+function buildSessionPush() {
+    return {
+        sessions: STATE.sessions.filter(s => _pendingSessions.has(s.id)),
+        deleted: STATE.deletedSessions.filter(t => _pendingDeleted.has(t.id)),
+        since: _sessionSeq
+    };
+}
+
+async function syncSessions() {
+    if (!SYNC.enabled || SESSION_SYNC.inFlight) return;
+    SESSION_SYNC.inFlight = true;
+    const payload = buildSessionPush();
+    try {
+        const resp = await fetch('api.php?action=sessions', {
+            method: 'POST',
+            headers: getSyncHeaders(),
+            body: JSON.stringify(payload),
+            credentials: 'same-origin'
+        });
+        if (!resp.ok) {
+            // Leave the pending set intact so the next change retries
+            console.warn('Session sync failed:', resp.status);
+            return;
+        }
+        const result = await resp.json();
+        payload.sessions.forEach(s => _pendingSessions.delete(s.id));
+        payload.deleted.forEach(t => _pendingDeleted.delete(t.id));
+        applySessionSync(result);
+    } catch (e) {
+        console.warn('Session sync network error:', e.message);
+    } finally {
+        SESSION_SYNC.inFlight = false;
+    }
+}
+
+// Switching accounts invalidates the pull cursor — _seq counts per account, so
+// a cursor from the old one would skip everything the new one already holds.
+// Local sessions are queued for push: they're permanent records, and adopting
+// an account should absorb what you did before linking, not discard it.
+function resetSessionSyncCursor() {
+    _sessionSeq = 0;
+    STATE.sessions.forEach(s => _pendingSessions.add(s.id));
+    STATE.deletedSessions.forEach(t => _pendingDeleted.add(t.id));
+    writeSessionLog();
+}
+
+function applySessionSync(result) {
+    if (!result) return;
+    mergeSessionLog(result.sessions, result.deleted);
+    if (typeof result.seq === 'number' && result.seq > _sessionSeq) _sessionSeq = result.seq;
+    writeSessionLog();
+    if (typeof refreshStatsIfVisible === 'function') refreshStatsIfVisible();
 }
 
 // --- HELPER: THUMBNAIL LOGIC ---
@@ -1010,6 +1594,10 @@ window.editGroup = (id) => {
 };
 
 window.resetRoutineProgress = (groupId) => {
+    // Reset means "I'm going to do this again", not "that never happened" —
+    // the sets you already did were a real session, so bank them first.
+    const group = STATE.groups.find(g => g.id === groupId);
+    if (group) commitSession(group, 'auto');
     clearWorkoutProgress(groupId);
     renderHome();
 };
@@ -1035,15 +1623,27 @@ window.completeRoutineProgress = (groupId) => {
         }
         return rests;
     });
+    // Completing a routine you had partly done finishes THAT session, so keep
+    // its id and its start time. Completing one that was already finished is a
+    // new session instead, or every later tap would rewrite the first record.
+    const prev = loadReconciledProgress(group);
+    const continuing = prev && hasAnyCompletedSets(prev) && !isRoutineComplete(group, prev);
     safeSetItem('workoutProgress_' + groupId, JSON.stringify({
         exIndex: group.exercises.length - 1,
         setIndex: parseInt(group.exercises[group.exercises.length - 1].sets) || 3,
         completedSets,
         completedRests,
+        // Whatever was genuinely timed before the tap is kept; the sets this
+        // synthesises have no durations, which reads as "done, untimed".
+        completedSetDurations: continuing ? prev.completedSetDurations : [],
+        completedRestDurations: continuing ? prev.completedRestDurations : [],
+        startedAt: continuing ? prev.startedAt : null,
+        sessionId: continuing ? prev.sessionId : null,
         timestamp: Date.now()
     }));
     touchUpdatedAt();
     debouncedSyncSave();
+    commitSession(group, 'complete');
     renderHome();
 };
 
@@ -1339,6 +1939,12 @@ window.startWorkout = (groupId, skipHash) => {
         && (Date.now() - progress.startedAt) < MAX_SESSION_MS
         && !isRoutineComplete(group, progress);
 
+    // Starting a fresh clock means the previous run is over. Bank it before
+    // this one writes over its snapshot — this is the "closed the tab, came
+    // back days later" case, and the only record of that workout.
+    const setsOnEntry = countCompletedSets(progress);
+    if (!resumable && setsOnEntry > 0) commitSession(group, 'auto');
+
     STATE.activeWorkout = {
         group: group,
         exIndex: progress.exIndex,
@@ -1347,6 +1953,13 @@ window.startWorkout = (groupId, skipHash) => {
         setStartTime: null,
         restEndTime: null,
         startedAt: resumable ? progress.startedAt : Date.now(),
+        // Resuming continues the same session record; a fresh clock is a new
+        // run and needs its own.
+        sessionId: resumable ? progress.sessionId : null,
+        // Sets already on the board when this run began — opening a finished
+        // routine carries them over. A run that adds nothing to this isn't a
+        // workout, and logging it would duplicate the session just committed.
+        baselineSets: resumable ? 0 : setsOnEntry,
         completedSets: progress.completedSets,
         completedRests: progress.completedRests,
         completedSetDurations: progress.completedSetDurations,
@@ -2111,14 +2724,25 @@ function finishWorkout() {
 
     // durationSec is the machine-readable value; the formatted string stays so
     // entries written here still render in older builds reading `duration`.
-    STATE.history.unshift({
+    // STATE.history is left exactly as it was — only a deliberate FINISH writes
+    // to it, so the legacy History modal behaves as it always has while the
+    // session log below records every way a workout can end.
+    const historyEntry = {
         date: new Date().toISOString(),
         groupId: group.id,
         groupName: group.name,
         durationSec: elapsedSeconds,
         duration: formatTimeSeconds(elapsedSeconds)
-    });
-    saveWorkoutProgress(); // preserve completed sets so home shows them
+    };
+    STATE.history.unshift(historyEntry);
+    saveWorkoutProgress(); // preserve completed sets so home shows them (and stamps sessionId)
+    // Commit AFTER the snapshot is written — commitSession reads it back
+    const session = commitSession(group, 'finish');
+    // Ties the legacy entry to its session so the timeline shows one workout,
+    // not two. Belt-and-braces only: history and sessions travel on different
+    // sync channels and can arrive out of step, so the timeline also matches
+    // on name + time.
+    if (session) historyEntry.sessionId = session.id;
     saveData();
 
     // The session is over. Leaving activeWorkout set kept a stale routine
@@ -2133,6 +2757,7 @@ function finishWorkout() {
 function resetAllProgress() {
     if (!confirm('Reset progress for all routines? Completed sets shown on the home screen will be cleared.')) return;
     STATE.groups.forEach(group => {
+        commitSession(group, 'auto'); // bank the work before wiping the board
         clearWorkoutProgress(group.id);
     });
     renderHome();
@@ -2187,7 +2812,14 @@ exportBtn.addEventListener('click', () => {
         groups: exportGroups,
         archived: STATE.archived,
         history: STATE.history,
-        progress: progress
+        progress: progress,
+        // Without this a backup would omit your entire training record, which
+        // is the one part of the data that can't be reconstructed
+        sessions: {
+            v: SESSION_LOG_VERSION,
+            sessions: STATE.sessions,
+            deleted: STATE.deletedSessions
+        }
     };
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(exportData));
     const downloadAnchorNode = document.createElement('a');
@@ -2207,7 +2839,7 @@ importFile.addEventListener('change', (e) => {
         try {
             const parsed = JSON.parse(event.target.result);
             if (parsed.groups && Array.isArray(parsed.groups)) {
-                if (!confirm('This will replace all your current routines, history, and progress. Continue?')) {
+                if (!confirm('This will replace all your current routines, history, and progress. Your workout records will be merged, not replaced. Continue?')) {
                     importFile.value = '';
                     return;
                 }
@@ -2232,6 +2864,19 @@ importFile.addEventListener('change', (e) => {
                     Object.keys(parsed.progress).forEach(groupId => {
                         safeSetItem('workoutProgress_' + groupId, JSON.stringify(parsed.progress[groupId]));
                     });
+                }
+
+                // Workout records MERGE rather than replace. Everything else in
+                // an import is a snapshot you can rebuild; the session log is
+                // permanent history, so an import must never be able to erase it.
+                if (parsed.sessions && typeof parsed.sessions === 'object') {
+                    const incoming = Array.isArray(parsed.sessions)
+                        ? parsed.sessions                       // tolerate a bare array
+                        : parsed.sessions.sessions;
+                    mergeSessionLog(incoming, parsed.sessions.deleted);
+                    STATE.sessions.forEach(s => _pendingSessions.add(s.id));
+                    STATE.deletedSessions.forEach(t => _pendingDeleted.add(t.id));
+                    saveSessionLog();
                 }
 
                 saveData();
@@ -2485,7 +3130,12 @@ window.deleteFromArchive = (idx) => {
     if (idx < 0 || idx >= STATE.archived.length) return;
     if (!confirm(`Permanently delete "${STATE.archived[idx].name}"? This cannot be undone.`)) return;
     const removed = STATE.archived.splice(idx, 1)[0];
-    if (removed) clearWorkoutProgress(removed.id); // free the orphaned progress key
+    if (removed) {
+        // Deleting the routine doesn't undo the workouts — sessions snapshot
+        // the name, so they stand on their own once the routine is gone
+        commitSession(removed, 'auto');
+        clearWorkoutProgress(removed.id); // free the orphaned progress key
+    }
     saveData();
     renderArchive();
 };
@@ -2511,7 +3161,10 @@ document.getElementById('bulk-delete-btn').addEventListener('click', () => {
     if (!confirm(`Permanently delete ${checked.length} routine(s)? This cannot be undone.`)) return;
     checked.sort((a, b) => b - a).forEach(idx => {
         const removed = STATE.archived.splice(idx, 1)[0];
-        if (removed) clearWorkoutProgress(removed.id); // free the orphaned progress key
+        if (removed) {
+            commitSession(removed, 'auto');
+            clearWorkoutProgress(removed.id); // free the orphaned progress key
+        }
     });
     saveData();
     renderArchive();
@@ -2607,8 +3260,27 @@ function setSyncingState(syncing) {
         syncIndicator.querySelector('.material-icons-outlined').textContent = 'sync';
     } else {
         syncIndicator.classList.remove('syncing');
+        // Don't paint over an unresolved problem with a reassuring tick
+        if (syncIndicator.classList.contains('sync-problem')) return;
         syncIndicator.querySelector('.material-icons-outlined').textContent = 'cloud_done';
     }
+}
+
+// A failure the user needs to know about. showSyncError alone isn't enough —
+// it writes into the sync modal, which is closed almost all of the time.
+function setSyncProblem(msg) {
+    syncIndicator.classList.remove('hidden');
+    syncIndicator.classList.add('sync-problem');
+    syncIndicator.title = msg;
+    syncIndicator.querySelector('.material-icons-outlined').textContent = 'cloud_off';
+    showSyncError(msg);
+}
+
+function clearSyncProblem() {
+    if (!syncIndicator.classList.contains('sync-problem')) return;
+    syncIndicator.classList.remove('sync-problem');
+    syncIndicator.title = 'Cloud Sync';
+    syncIndicator.querySelector('.material-icons-outlined').textContent = 'cloud_done';
 }
 
 function buildSyncPayload() {
@@ -2724,16 +3396,31 @@ async function syncSave() {
     SYNC._dirty = false;
     SYNC._inFlight = true;
     try {
+        const body = JSON.stringify(buildSyncPayload());
+        // api.php rejects anything over 1 MB. Sessions sync separately so this
+        // payload shouldn't grow, but a silent 413 would stop sync forever with
+        // nothing on screen to say so — surface it instead of logging quietly.
+        if (body.length > MAX_SYNC_BYTES) {
+            SYNC._dirty = true;
+            setSyncProblem('Your data is too large to sync (' + Math.round(body.length / 1024) + ' KB). Nothing has been lost on this device.');
+            console.warn('Sync payload over the server limit:', body.length, 'bytes');
+            return;
+        }
         const resp = await fetch('api.php?action=save', {
             method: 'POST',
             headers: getSyncHeaders(),
-            body: JSON.stringify(buildSyncPayload()),
+            body: body,
             credentials: 'same-origin'
         });
         if (!resp.ok) {
             SYNC._dirty = true; // server rejected — keep trying on next change/flush
             const err = await resp.json().catch(() => ({}));
+            if (resp.status === 413) {
+                setSyncProblem('The server refused your data as too large. Nothing has been lost on this device.');
+            }
             console.warn('Sync save failed:', err.error || resp.status);
+        } else {
+            clearSyncProblem();
         }
     } catch (e) {
         // Network error — silent, localStorage is the fallback
@@ -2818,6 +3505,9 @@ async function checkSyncAuth() {
             updateSyncUI();
             // Load data from server on startup
             await syncLoad();
+            // Sessions ride their own endpoint — one round trip that pushes
+            // anything recorded offline and pulls what other devices added
+            await syncSessions();
         } else if (storedToken) {
             // Cookie failed but we have a localStorage token — clear stale token
             clearSyncToken();
@@ -2869,10 +3559,12 @@ document.getElementById('sync-register-btn').addEventListener('click', async () 
         SYNC.name = result.name;
         SYNC.enabled = true;
         saveSyncToken(result.token, result.name);
+        resetSessionSyncCursor();
         updateSyncUI();
 
         // Upload current local data to server
         await syncSave();
+        await syncSessions();
     } catch (e) {
         showSyncError('Network error — check your connection');
     }
@@ -2909,10 +3601,14 @@ document.getElementById('sync-login-btn').addEventListener('click', async () => 
         SYNC.name = result.name;
         SYNC.enabled = true;
         saveSyncToken(tokenInput, result.name);
+        resetSessionSyncCursor();
         updateSyncUI();
 
         // Load data from server (replaces local) — explicit, so force the pull
         await syncLoad(true);
+        // Sessions merge rather than being replaced: they're permanent records,
+        // so linking an account absorbs both sides instead of discarding one
+        await syncSessions();
     } catch (e) {
         showSyncError('Network error — check your connection');
     }
@@ -2934,6 +3630,7 @@ document.getElementById('sync-copy-link').addEventListener('click', () => {
 document.getElementById('sync-now-btn').addEventListener('click', async () => {
     await syncSave();
     await syncLoad();
+    await syncSessions();
     const btn = document.getElementById('sync-now-btn');
     const orig = btn.textContent;
     btn.textContent = 'Synced!';
@@ -2952,6 +3649,7 @@ document.getElementById('sync-logout-btn').addEventListener('click', async () =>
     SYNC.name = null;
     SYNC.enabled = false;
     clearSyncToken();
+    resetSessionSyncCursor(); // next login re-pulls from scratch and merges
     updateSyncUI();
 });
 
@@ -3004,6 +3702,668 @@ workoutHeaderHero.addEventListener('click', (e) => {
             { transform: 'translate(0, 0)' }
         ], { duration: 280, easing: 'cubic-bezier(.4,0,.2,1)' });
     }
+});
+
+// --- STATS VIEW ---
+//
+// Everything here reads through deriveSession / aggregateSessions and never
+// touches a raw record, so the log's shape has exactly two consumers.
+// Charts are hand-rolled SVG: no library, no CDN, and colours come from CSS
+// classes so the theme's custom properties stay the single source of truth.
+
+const statsTiles = document.getElementById('stats-tiles');
+const statsHeatmap = document.getElementById('stats-heatmap');
+const statsHeatmapNote = document.getElementById('stats-heatmap-note');
+const statsWeekly = document.getElementById('stats-weekly');
+const statsExerciseChart = document.getElementById('stats-exercise-chart');
+const statsExerciseSelect = document.getElementById('stats-exercise-select');
+const statsTimeline = document.getElementById('stats-timeline');
+const statsLoadMore = document.getElementById('stats-load-more');
+const statsEmpty = document.getElementById('stats-empty');
+const statsBody = document.getElementById('stats-body');
+const statsUnitToggle = document.getElementById('stats-unit-toggle');
+const sessionModal = document.getElementById('session-modal');
+const sessionEditBody = document.getElementById('session-edit-body');
+
+const STATS_PAGE = 50;
+const HEATMAP_WEEKS = 26;
+const WEEKLY_WEEKS = 12;
+
+const STATS = {
+    unit: localStorage.getItem('statsUnit') === 'kg' ? 'kg' : 'lbs',
+    showPartial: true,
+    weeklyMetric: 'sessions',
+    exercise: null,
+    shown: STATS_PAGE,
+    expanded: new Set(),
+    editingId: null
+};
+
+function openStats(skipHash) {
+    // Mirrors the app-title handler: leaving a workout running would keep a
+    // 100ms interval alive behind this view, and a rest could chime here.
+    // Progress is persisted continuously, so nothing is lost by stopping.
+    if (STATE.activeWorkout) {
+        clearInterval(workoutTimerInterval);
+        STATE.activeWorkout = null;
+    }
+    closeModal(exerciseModal);
+    STATS.shown = STATS_PAGE;
+    switchView('stats', true);
+    if (!skipHash) updateHash('stats');
+    renderStats();
+}
+
+function refreshStatsIfVisible() {
+    if (views.stats && !views.stats.classList.contains('hidden')) renderStats();
+}
+
+// --- timeline source ---
+
+// Legacy history entries have no structure to show, but they are still real
+// workouts, so they appear alongside sessions as low-detail rows.
+function legacyEntry(e) {
+    const at = new Date(e.date).getTime();
+    const durationSec = historyDurationSec(e);
+    return {
+        id: null, legacy: true, edited: false,
+        name: e.groupName || 'Workout', groupId: e.groupId || null,
+        how: 'legacy', start: durationSec > 0 ? at - durationSec * 1000 : null, end: at,
+        durationSec, workSec: 0, restSec: 0, idleSec: 0,
+        setsDone: 0, targetSets: 0, reps: 0,
+        volume: { lbs: 0, kg: 0 }, exercises: [],
+        timed: durationSec > 0, complete: true
+    };
+}
+
+function buildTimelineEntries() {
+    const sessions = STATE.sessions.map(deriveSession);
+    const legacy = STATE.history.filter(e => {
+        if (!e || !e.date) return false;
+        const at = new Date(e.date).getTime();
+        if (!Number.isFinite(at)) return false;
+        if (e.sessionId && sessions.some(s => s.id === e.sessionId)) return false;
+        // The marker travels on the main blob and sessions on their own
+        // channel, so they can arrive out of step — fall back to matching the
+        // workout itself rather than showing it twice.
+        return !sessions.some(s => s.end && s.name === e.groupName
+            && Math.abs(s.end - at) <= MIGRATE_MATCH_MS);
+    }).map(legacyEntry);
+    return sessions.concat(legacy).sort((a, b) => (b.end || 0) - (a.end || 0));
+}
+
+// "Partial" = nothing was timed, or the routine wasn't finished. Kept visible
+// by default because they're still training, hideable because they skew averages.
+function isPartial(d) {
+    return !d.timed || !d.complete;
+}
+
+function visibleEntries() {
+    const all = buildTimelineEntries();
+    return STATS.showPartial ? all : all.filter(d => !isPartial(d));
+}
+
+// --- units + formatting ---
+
+function volumeIn(vol, unit) {
+    return unit === 'kg'
+        ? vol.kg + convertWeight(vol.lbs, 'lbs', 'kg')
+        : vol.lbs + convertWeight(vol.kg, 'kg', 'lbs');
+}
+
+function formatVolume(v) {
+    if (v >= 10000) return (v / 1000).toFixed(v >= 100000 ? 0 : 1) + 'k';
+    return Math.round(v).toLocaleString();
+}
+
+function formatDurationShort(sec) {
+    if (!sec) return '0m';
+    const h = Math.floor(sec / 3600);
+    const m = Math.round((sec % 3600) / 60);
+    if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+    return `${Math.max(1, m)}m`;
+}
+
+function weekStart(date) {
+    const d = new Date(date);
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - d.getDay());
+    return d;
+}
+
+// --- render ---
+
+function renderStats() {
+    const entries = visibleEntries();
+    const hasAny = buildTimelineEntries().length > 0;
+    statsEmpty.classList.toggle('hidden', hasAny);
+    statsBody.classList.toggle('hidden', !hasAny);
+    statsUnitToggle.textContent = STATS.unit;
+    if (!hasAny) return;
+
+    renderStatsTiles(entries);
+    renderHeatmap(entries);
+    renderWeekly(entries);
+    renderExerciseChart(entries);
+    renderTimeline(entries);
+}
+
+function renderStatsTiles(entries) {
+    const now = Date.now();
+    const weekAgo = weekStart(new Date()).getTime();
+    const monthAgo = now - 30 * 86400000;
+
+    const sum = (list) => list.reduce((acc, d) => {
+        acc.sessions++;
+        acc.sec += d.durationSec;
+        acc.volume += volumeIn(d.volume, STATS.unit);
+        acc.reps += d.reps;
+        return acc;
+    }, { sessions: 0, sec: 0, volume: 0, reps: 0 });
+
+    const thisWeek = sum(entries.filter(d => d.end >= weekAgo));
+    const last30 = sum(entries.filter(d => d.end >= monthAgo));
+    const all = sum(entries);
+
+    const tile = (label, value, sub) =>
+        `<div class="stats-tile"><span class="stats-tile-label">${escapeHtml(label)}</span>`
+        + `<span class="stats-tile-value">${escapeHtml(value)}</span>`
+        + `<span class="stats-tile-sub">${escapeHtml(sub)}</span></div>`;
+
+    statsTiles.innerHTML = [
+        tile('This week', thisWeek.sessions + (thisWeek.sessions === 1 ? ' session' : ' sessions'), formatDurationShort(thisWeek.sec) + ' trained'),
+        tile('Last 30 days', last30.sessions + (last30.sessions === 1 ? ' session' : ' sessions'), formatDurationShort(last30.sec) + ' trained'),
+        tile('All time', all.sessions + (all.sessions === 1 ? ' session' : ' sessions'), formatDurationShort(all.sec) + ' trained'),
+        // Bodyweight work lifts nothing, so reps sit alongside volume rather
+        // than being invisible in it
+        tile('Total lifted', formatVolume(all.volume) + ' ' + STATS.unit, all.reps.toLocaleString() + ' reps')
+    ].join('');
+}
+
+function renderHeatmap(entries) {
+    const CELL = 12, GAP = 3, STEP = CELL + GAP, LEFT = 24, TOP = 16;
+    const byDay = new Map();
+    entries.forEach(d => {
+        if (!d.end) return;
+        const k = dayKey(new Date(d.end));
+        const cur = byDay.get(k) || { sessions: 0, sec: 0 };
+        cur.sessions++;
+        cur.sec += d.durationSec;
+        byDay.set(k, cur);
+    });
+
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const end = new Date(today);
+    end.setDate(end.getDate() + (6 - end.getDay())); // end of the current week
+    const start = new Date(end);
+    start.setDate(start.getDate() - (HEATMAP_WEEKS * 7 - 1));
+
+    // Shade by where a day sits in the distribution, not as a fraction of the
+    // busiest day: sessions cluster around a usual length, so scaling off the
+    // max collapses everything into one or two shades, and a single marathon
+    // session would wash the rest of the year out.
+    const totals = [...byDay.values()].map(v => v.sec).sort((a, b) => a - b);
+    const cut = (p) => totals.length ? totals[Math.min(totals.length - 1, Math.floor(totals.length * p))] : 0;
+    const breaks = [cut(0.25), cut(0.5), cut(0.75)];
+
+    const width = LEFT + HEATMAP_WEEKS * STEP;
+    const height = TOP + 7 * STEP;
+    let cells = '', months = '';
+    let lastMonth = -1;
+
+    for (let w = 0; w < HEATMAP_WEEKS; w++) {
+        for (let dow = 0; dow < 7; dow++) {
+            const date = new Date(start);
+            date.setDate(date.getDate() + w * 7 + dow);
+            if (date > today) continue;
+            const hit = byDay.get(dayKey(date));
+            // Empty, then one step per quartile of the days actually trained
+            let level = 0;
+            if (hit) {
+                level = hit.sec > breaks[2] ? 4 : hit.sec > breaks[1] ? 3 : hit.sec > breaks[0] ? 2 : 1;
+            }
+            const x = LEFT + w * STEP, y = TOP + dow * STEP;
+            const label = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+                + (hit ? ` — ${hit.sessions} session${hit.sessions === 1 ? '' : 's'}, ${formatDurationShort(hit.sec)}` : ' — rest day');
+            cells += `<rect class="hm-cell hm-l${level}" x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="2"><title>${escapeHtml(label)}</title></rect>`;
+        }
+        const first = new Date(start);
+        first.setDate(first.getDate() + w * 7);
+        if (first.getMonth() !== lastMonth) {
+            lastMonth = first.getMonth();
+            months += `<text class="chart-label" x="${LEFT + w * STEP}" y="10">${first.toLocaleDateString(undefined, { month: 'short' })}</text>`;
+        }
+    }
+
+    // Mon / Wed / Fri only — seven labels at this size is unreadable
+    let dayLabels = '';
+    [[1, 'M'], [3, 'W'], [5, 'F']].forEach(([dow, ch]) => {
+        dayLabels += `<text class="chart-label" x="0" y="${TOP + dow * STEP + CELL - 2}">${ch}</text>`;
+    });
+
+    statsHeatmap.innerHTML = `<svg viewBox="0 0 ${width} ${height}" class="chart-svg" role="img" aria-label="Training calendar, last ${HEATMAP_WEEKS} weeks">${months}${dayLabels}${cells}</svg>`;
+
+    const trained = byDay.size;
+    statsHeatmapNote.textContent = `${trained} day${trained === 1 ? '' : 's'} in the last ${HEATMAP_WEEKS} weeks`;
+}
+
+function renderWeekly(entries) {
+    const W = 320, H = 120, LEFT = 30, BOTTOM = 18, TOP = 6;
+    const buckets = aggregateSessions(entries, d => dayKey(weekStart(d)));
+
+    const weeks = [];
+    const cursor = weekStart(new Date());
+    for (let i = WEEKLY_WEEKS - 1; i >= 0; i--) {
+        const d = new Date(cursor);
+        d.setDate(d.getDate() - i * 7);
+        const b = buckets.get(dayKey(d));
+        let value = 0;
+        if (b) {
+            value = STATS.weeklyMetric === 'sessions' ? b.sessions
+                : STATS.weeklyMetric === 'duration' ? b.durationSec / 60
+                    : volumeIn(b.volume, STATS.unit);
+        }
+        weeks.push({ date: d, value });
+    }
+
+    const max = Math.max(1, ...weeks.map(w => w.value));
+    const plotW = W - LEFT, plotH = H - BOTTOM - TOP;
+    const slot = plotW / weeks.length;
+    const barW = Math.max(4, slot * 0.6);
+
+    const fmt = (v) => STATS.weeklyMetric === 'sessions' ? String(Math.round(v))
+        : STATS.weeklyMetric === 'duration' ? formatDurationShort(Math.round(v * 60))
+            : formatVolume(v) + ' ' + STATS.unit;
+
+    let bars = '', labels = '';
+    weeks.forEach((w, i) => {
+        const h = max > 0 ? (w.value / max) * plotH : 0;
+        const x = LEFT + i * slot + (slot - barW) / 2;
+        const y = TOP + plotH - h;
+        bars += `<rect class="chart-bar${w.value > 0 ? '' : ' empty'}" x="${x}" y="${y}" width="${barW}" height="${Math.max(w.value > 0 ? 2 : 1, h)}" rx="2">`
+            + `<title>${escapeHtml('Week of ' + w.date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' — ' + fmt(w.value))}</title></rect>`;
+        if (i % 3 === 0) {
+            labels += `<text class="chart-label" x="${LEFT + i * slot + slot / 2}" y="${H - 5}" text-anchor="middle">${w.date.toLocaleDateString(undefined, { month: 'numeric', day: 'numeric' })}</text>`;
+        }
+    });
+
+    const axis = `<text class="chart-label" x="0" y="${TOP + 8}">${escapeHtml(fmt(max))}</text>`
+        + `<line class="chart-axis" x1="${LEFT}" y1="${TOP + plotH}" x2="${W}" y2="${TOP + plotH}" />`;
+
+    statsWeekly.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" role="img" aria-label="Weekly training">${axis}${bars}${labels}</svg>`;
+}
+
+function renderExerciseChart(entries) {
+    // Distinct exercise names, most recently trained first
+    const names = [];
+    entries.forEach(d => d.exercises.forEach(ex => {
+        if (ex.setsDone > 0 && !names.includes(ex.name)) names.push(ex.name);
+    }));
+
+    if (!names.length) {
+        statsExerciseSelect.innerHTML = '';
+        statsExerciseSelect.classList.add('hidden');
+        statsExerciseChart.innerHTML = '<div class="empty-state">No exercise data yet.</div>';
+        return;
+    }
+    statsExerciseSelect.classList.remove('hidden');
+    if (!STATS.exercise || !names.includes(STATS.exercise)) STATS.exercise = names[0];
+    statsExerciseSelect.innerHTML = names
+        .map(n => `<option value="${escapeHtml(n)}"${n === STATS.exercise ? ' selected' : ''}>${escapeHtml(n)}</option>`)
+        .join('');
+
+    // Oldest first so the line reads left to right
+    const points = [];
+    entries.slice().reverse().forEach(d => {
+        const ex = d.exercises.find(e => e.name === STATS.exercise && e.setsDone > 0);
+        if (!ex || !d.end) return;
+        points.push({
+            at: d.end,
+            weight: convertWeight(ex.maxWeight, ex.unit, STATS.unit),
+            volume: convertWeight(ex.volume, ex.unit, STATS.unit)
+        });
+    });
+
+    if (points.length < 1) {
+        statsExerciseChart.innerHTML = '<div class="empty-state">No sets recorded for this exercise.</div>';
+        return;
+    }
+
+    const W = 320, H = 130, LEFT = 34, RIGHT = 6, TOP = 8, BOTTOM = 18;
+    const plotW = W - LEFT - RIGHT, plotH = H - TOP - BOTTOM;
+    const maxW = Math.max(1, ...points.map(p => p.weight));
+    const maxV = Math.max(1, ...points.map(p => p.volume));
+    const x = (i) => points.length === 1 ? LEFT + plotW / 2 : LEFT + (i / (points.length - 1)) * plotW;
+    const y = (v) => TOP + plotH - (v / maxW) * plotH;
+
+    // Volume as faint bars behind, on its own scale — the shapes are what
+    // matter here, not a shared axis
+    const barW = Math.max(3, Math.min(14, plotW / points.length * 0.5));
+    let bars = '';
+    points.forEach((p, i) => {
+        const h = (p.volume / maxV) * plotH;
+        bars += `<rect class="chart-bar faint" x="${x(i) - barW / 2}" y="${TOP + plotH - h}" width="${barW}" height="${Math.max(1, h)}" rx="2"></rect>`;
+    });
+
+    const line = points.map((p, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(p.weight).toFixed(1)}`).join(' ');
+    let dots = '';
+    points.forEach((p, i) => {
+        const when = new Date(p.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+        dots += `<circle class="chart-dot" cx="${x(i).toFixed(1)}" cy="${y(p.weight).toFixed(1)}" r="3">`
+            + `<title>${escapeHtml(`${when} — ${Math.round(p.weight)} ${STATS.unit}, ${formatVolume(p.volume)} ${STATS.unit} volume`)}</title></circle>`;
+    });
+
+    const axis = `<text class="chart-label" x="0" y="${TOP + 8}">${Math.round(maxW)} ${escapeHtml(STATS.unit)}</text>`
+        + `<line class="chart-axis" x1="${LEFT}" y1="${TOP + plotH}" x2="${W - RIGHT}" y2="${TOP + plotH}" />`
+        + `<text class="chart-label" x="${LEFT}" y="${H - 5}">${escapeHtml(new Date(points[0].at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))}</text>`
+        + `<text class="chart-label" x="${W - RIGHT}" y="${H - 5}" text-anchor="end">${escapeHtml(new Date(points[points.length - 1].at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }))}</text>`;
+
+    statsExerciseChart.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="chart-svg" role="img" aria-label="Progress for ${escapeHtml(STATS.exercise)}">`
+        + `${axis}${bars}<path class="chart-line" d="${line}" fill="none" />${dots}</svg>`;
+}
+
+const HOW_LABEL = { finish: 'Finished', complete: 'Marked complete', auto: 'Unfinished', migrated: 'Imported', legacy: 'History' };
+
+function renderTimeline(entries) {
+    statsTimeline.innerHTML = '';
+    if (!entries.length) {
+        statsTimeline.innerHTML = '<div class="empty-state">Nothing matches this filter.</div>';
+        statsLoadMore.classList.add('hidden');
+        return;
+    }
+
+    // Paged rather than rendering thousands of rows of innerHTML at once
+    const page = entries.slice(0, STATS.shown);
+    page.forEach(d => statsTimeline.appendChild(buildTimelineRow(d)));
+    statsLoadMore.classList.toggle('hidden', entries.length <= STATS.shown);
+    statsLoadMore.textContent = `Load more (${entries.length - STATS.shown} older)`;
+}
+
+function buildTimelineRow(d) {
+    const row = document.createElement('div');
+    row.className = 'session-row' + (isPartial(d) ? ' is-partial' : '');
+    const when = new Date(d.end);
+    const dateStr = when.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+    const timeStr = when.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const vol = volumeIn(d.volume, STATS.unit);
+
+    const badges = [];
+    if (d.how !== 'finish') badges.push(`<span class="session-badge">${escapeHtml(HOW_LABEL[d.how] || d.how)}</span>`);
+    if (d.edited) badges.push('<span class="session-badge">Edited</span>');
+
+    const facts = [];
+    if (d.durationSec) facts.push(formatTimeSeconds(d.durationSec));
+    if (d.setsDone) facts.push(`${d.setsDone} set${d.setsDone === 1 ? '' : 's'}`);
+    if (vol > 0) facts.push(`${formatVolume(vol)} ${STATS.unit}`);
+
+    row.innerHTML = `
+        <div class="session-head" role="button" tabindex="0">
+            <div class="session-head-main">
+                <span class="session-name">${escapeHtml(d.name)}</span>
+                <span class="session-when">${escapeHtml(dateStr)} at ${escapeHtml(timeStr)}</span>
+            </div>
+            <div class="session-head-side">
+                <span class="session-facts">${facts.map(escapeHtml).join(' &middot; ')}</span>
+                ${badges.join('')}
+                <span class="material-icons-outlined session-chevron">expand_more</span>
+            </div>
+        </div>
+        <div class="session-detail hidden"></div>
+    `;
+
+    const head = row.querySelector('.session-head');
+    const detail = row.querySelector('.session-detail');
+    const toggle = () => {
+        const open = detail.classList.toggle('hidden');
+        row.classList.toggle('open', !open);
+        if (!open && !detail.dataset.built) {
+            detail.innerHTML = buildSessionDetailHtml(d);
+            detail.dataset.built = '1';
+            const editBtn = detail.querySelector('[data-action="edit-session"]');
+            if (editBtn) editBtn.addEventListener('click', () => openSessionEditor(d.id));
+        }
+        if (d.id) {
+            if (open) STATS.expanded.delete(d.id); else STATS.expanded.add(d.id);
+        }
+    };
+    head.addEventListener('click', toggle);
+    head.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        toggle();
+    });
+    if (d.id && STATS.expanded.has(d.id)) toggle();
+    return row;
+}
+
+function buildSessionDetailHtml(d) {
+    if (d.legacy) {
+        return '<p class="stats-note">Recorded before detailed tracking existed — only the date and duration were saved.</p>';
+    }
+
+    const split = [];
+    if (d.workSec) split.push(`${formatDurationShort(d.workSec)} working`);
+    if (d.restSec) split.push(`${formatDurationShort(d.restSec)} resting`);
+    if (d.idleSec) split.push(`${formatDurationShort(d.idleSec)} idle`);
+
+    const rows = d.exercises.map((ex, i) => {
+        const src = (STATE.sessions.find(s => s.id === d.id) || {}).ex || [];
+        const raw = src[i] || {};
+        const chips = [];
+        (raw.setSec || []).forEach((sec, si) => {
+            if (sec === null || sec === undefined) {
+                chips.push(`<span class="chip chip-skip" title="Not performed">–</span>`);
+            } else {
+                chips.push(`<span class="chip chip-set" title="Set ${si + 1}">${sec > 0 ? escapeHtml(formatSetDuration(sec)) : '&check;'}</span>`);
+            }
+            const rest = (raw.restSec || [])[si];
+            if (rest !== undefined && rest !== null) {
+                const over = raw.rest > 0 ? rest - raw.rest : 0;
+                const title = raw.rest > 0 ? `Rest after set ${si + 1} — target ${raw.rest}s (${over >= 0 ? '+' : ''}${over}s)` : `Rest after set ${si + 1}`;
+                chips.push(`<span class="chip chip-rest" title="${escapeHtml(title)}">${rest > 0 ? escapeHtml(formatSetDuration(rest)) : '&check;'}</span>`);
+            }
+        });
+        if (raw.betweenRestSec !== null && raw.betweenRestSec !== undefined) {
+            const over = raw.betweenRest > 0 ? raw.betweenRestSec - raw.betweenRest : 0;
+            const title = raw.betweenRest > 0 ? `Rest after exercise — target ${raw.betweenRest}s (${over >= 0 ? '+' : ''}${over}s)` : 'Rest after exercise';
+            chips.push(`<span class="chip chip-rest after" title="${escapeHtml(title)}">${raw.betweenRestSec > 0 ? escapeHtml(formatSetDuration(raw.betweenRestSec)) : '&check;'}</span>`);
+        }
+
+        const load = raw.weight ? `${escapeHtml(String(perSet(raw.weight, 0)))} ${escapeHtml(ex.unit)} &times; ${escapeHtml(String(perSet(raw.reps, 0)))}` : `${escapeHtml(String(perSet(raw.reps, 0) || 0))} reps`;
+        return `<div class="session-ex">
+            <div class="session-ex-head">
+                <span class="session-ex-name">${escapeHtml(ex.name)}</span>
+                <span class="session-ex-meta">${ex.setsDone}/${ex.targetSets} sets &middot; ${load}</span>
+            </div>
+            <div class="session-chips">${chips.join('')}</div>
+        </div>`;
+    }).join('');
+
+    return `${split.length ? `<p class="stats-note">${escapeHtml(split.join(' · '))}</p>` : ''}
+        ${rows || '<p class="stats-note">No exercises recorded.</p>'}
+        <div class="session-detail-actions">
+            <button class="btn secondary small" data-action="edit-session">Edit or delete</button>
+        </div>`;
+}
+
+// --- session editor ---
+
+function toLocalInputValue(ms) {
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// Empty input = the set never happened; 0 = happened but untimed. Keeping both
+// expressible is what lets the editor round-trip a record without inventing data.
+function parseDurationInput(value) {
+    const s = String(value).trim();
+    if (s === '') return null;
+    const n = Math.round(Number(s));
+    return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function openSessionEditor(id) {
+    const session = STATE.sessions.find(s => s.id === id);
+    if (!session) return;
+    STATS.editingId = id;
+
+    const exRows = (session.ex || []).map((ex, i) => {
+        const sets = (ex.setSec || []).map((sec, si) => `
+            <label class="sess-set">
+                <span>Set ${si + 1}</span>
+                <input type="number" min="0" step="1" data-ex="${i}" data-set="${si}"
+                    value="${sec === null || sec === undefined ? '' : escapeHtml(String(sec))}" placeholder="–">
+            </label>`).join('');
+        const rests = (ex.restSec || []).map((sec, si) => `
+            <label class="sess-set rest">
+                <span>Rest ${si + 1}</span>
+                <input type="number" min="0" step="1" data-ex="${i}" data-rest="${si}"
+                    value="${sec === null || sec === undefined ? '' : escapeHtml(String(sec))}" placeholder="–">
+            </label>`).join('');
+        const after = `
+            <label class="sess-set rest">
+                <span>After</span>
+                <input type="number" min="0" step="1" data-ex="${i}" data-between="1"
+                    value="${ex.betweenRestSec === null || ex.betweenRestSec === undefined ? '' : escapeHtml(String(ex.betweenRestSec))}" placeholder="–">
+            </label>`;
+        return `<div class="sess-ex">
+            <div class="sess-ex-top">
+                <input type="text" class="sess-ex-name" data-ex="${i}" data-field="name" value="${escapeHtml(ex.name || '')}">
+                <div class="sess-ex-load">
+                    <label><span>Weight</span><input type="number" step="any" data-ex="${i}" data-field="weight" value="${escapeHtml(String(Array.isArray(ex.weight) ? ex.weight[0] : (ex.weight ?? 0)))}"></label>
+                    <label><span>Reps</span><input type="number" min="0" step="1" data-ex="${i}" data-field="reps" value="${escapeHtml(String(Array.isArray(ex.reps) ? ex.reps[0] : (ex.reps ?? 0)))}"></label>
+                </div>
+            </div>
+            <div class="sess-sets">${sets}${rests}${after}</div>
+        </div>`;
+    }).join('');
+
+    sessionEditBody.innerHTML = `
+        <div class="sess-meta">
+            <label><span>Routine</span><input type="text" id="sess-name" value="${escapeHtml(session.name || '')}"></label>
+            <label><span>Date &amp; time</span><input type="datetime-local" id="sess-when" value="${escapeHtml(toLocalInputValue(session.end || Date.now()))}"></label>
+        </div>
+        <p class="stats-note">Times are in seconds. Leave a box empty for a set or rest that didn't happen; enter 0 for one that happened but wasn't timed.</p>
+        ${exRows || '<p class="stats-note">No exercises recorded.</p>'}
+    `;
+    openModal(sessionModal);
+}
+
+function saveSessionEdits() {
+    const session = STATE.sessions.find(s => s.id === STATS.editingId);
+    if (!session) return;
+
+    const nameEl = document.getElementById('sess-name');
+    const whenEl = document.getElementById('sess-when');
+    const updated = JSON.parse(JSON.stringify(session));
+
+    updated.name = (nameEl.value || '').trim() || session.name;
+
+    const newEnd = new Date(whenEl.value).getTime();
+    if (Number.isFinite(newEnd)) {
+        // Shift the start with it so the recorded duration survives a date fix
+        const span = (session.start && session.end) ? session.end - session.start : null;
+        updated.end = newEnd;
+        updated.start = span !== null ? newEnd - span : session.start;
+    }
+
+    sessionEditBody.querySelectorAll('input[data-ex]').forEach(input => {
+        const i = Number(input.dataset.ex);
+        const ex = updated.ex && updated.ex[i];
+        if (!ex) return;
+        if (input.dataset.field === 'name') {
+            ex.name = input.value.trim() || ex.name;
+        } else if (input.dataset.field === 'weight') {
+            const n = Number(input.value);
+            if (Number.isFinite(n)) ex.weight = n;
+        } else if (input.dataset.field === 'reps') {
+            const n = Math.round(Number(input.value));
+            if (Number.isFinite(n) && n >= 0) ex.reps = n;
+        } else if (input.dataset.set !== undefined) {
+            ex.setSec[Number(input.dataset.set)] = parseDurationInput(input.value);
+        } else if (input.dataset.rest !== undefined) {
+            ex.restSec[Number(input.dataset.rest)] = parseDurationInput(input.value);
+        } else if (input.dataset.between !== undefined) {
+            ex.betweenRestSec = parseDurationInput(input.value);
+        }
+    });
+
+    updated.edited = true;   // commitSession leaves hand-edited records alone
+    updated.mod = Date.now(); // higher mod wins the merge on every other device
+    upsertSession(updated);
+    closeModal(sessionModal);
+    STATS.editingId = null;
+    renderStats();
+}
+
+// --- wiring ---
+
+document.getElementById('view-stats-btn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    settingsMenu.classList.add('hidden');
+    openStats();
+});
+
+document.getElementById('stats-back-btn').addEventListener('click', () => {
+    switchView('home');
+    renderHome();
+});
+
+statsUnitToggle.addEventListener('click', () => {
+    STATS.unit = STATS.unit === 'lbs' ? 'kg' : 'lbs';
+    safeSetItem('statsUnit', STATS.unit);
+    renderStats();
+});
+
+document.getElementById('stats-show-partial').addEventListener('change', (e) => {
+    STATS.showPartial = e.target.checked;
+    STATS.shown = STATS_PAGE;
+    renderStats();
+});
+
+document.getElementById('stats-weekly-metric').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-metric]');
+    if (!btn) return;
+    STATS.weeklyMetric = btn.dataset.metric;
+    document.querySelectorAll('#stats-weekly-metric .stats-seg-btn')
+        .forEach(b => b.classList.toggle('active', b === btn));
+    renderWeekly(visibleEntries());
+});
+
+statsExerciseSelect.addEventListener('change', () => {
+    STATS.exercise = statsExerciseSelect.value;
+    renderExerciseChart(visibleEntries());
+});
+
+statsLoadMore.addEventListener('click', () => {
+    STATS.shown += STATS_PAGE;
+    renderTimeline(visibleEntries());
+});
+
+document.getElementById('save-session-btn').addEventListener('click', saveSessionEdits);
+document.getElementById('cancel-session-btn').addEventListener('click', () => {
+    closeModal(sessionModal);
+    STATS.editingId = null;
+});
+document.getElementById('close-session-modal').addEventListener('click', () => {
+    closeModal(sessionModal);
+    STATS.editingId = null;
+});
+sessionModal.addEventListener('click', (e) => {
+    if (e.target === sessionModal) {
+        closeModal(sessionModal);
+        STATS.editingId = null;
+    }
+});
+document.getElementById('delete-session-btn').addEventListener('click', () => {
+    if (!STATS.editingId) return;
+    if (!confirm('Delete this workout record? This cannot be undone.')) return;
+    deleteSession(STATS.editingId);
+    closeModal(sessionModal);
+    STATS.editingId = null;
+    renderStats();
 });
 
 // Start

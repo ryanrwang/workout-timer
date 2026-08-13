@@ -30,6 +30,8 @@
                     <div id="settings-menu" class="dropdown-menu hidden">
                         <button id="reset-all-btn" class="dropdown-item mobile-only"><span
                                 class="material-icons-outlined">restart_alt</span> Reset All</button>
+                        <button id="view-stats-btn" class="dropdown-item"><span
+                                class="material-icons-outlined">insights</span> Stats</button>
                         <button id="view-history-btn" class="dropdown-item"><span
                                 class="material-icons-outlined">history</span> History</button>
                         <button id="mute-toggle" class="dropdown-item"><span
@@ -81,6 +83,61 @@
 
                 <div id="edit-exercise-list" class="card-list">
                     <!-- Exercise items injected here -->
+                </div>
+            </section>
+
+            <!-- VIEW: STATS -->
+            <section id="view-stats" class="view hidden">
+                <div class="section-header">
+                    <button id="stats-back-btn" class="btn secondary">Back</button>
+                    <h2>Stats</h2>
+                    <button id="stats-unit-toggle" class="btn secondary small" title="Switch weight units">lbs</button>
+                </div>
+
+                <div id="stats-empty" class="empty-state hidden">No workouts recorded yet. Finish a routine and it will show up here.</div>
+
+                <div id="stats-body">
+                    <div id="stats-tiles" class="stats-tiles"></div>
+
+                    <div class="stats-panel glass-panel">
+                        <div class="stats-panel-head">
+                            <h3>Training calendar</h3>
+                            <span class="stats-note" id="stats-heatmap-note"></span>
+                        </div>
+                        <div id="stats-heatmap" class="stats-chart"></div>
+                    </div>
+
+                    <div class="stats-panel glass-panel">
+                        <div class="stats-panel-head">
+                            <h3>By week</h3>
+                            <div class="stats-seg" id="stats-weekly-metric" role="group" aria-label="Weekly metric">
+                                <button class="stats-seg-btn active" data-metric="sessions">Sessions</button>
+                                <button class="stats-seg-btn" data-metric="duration">Time</button>
+                                <button class="stats-seg-btn" data-metric="volume">Volume</button>
+                            </div>
+                        </div>
+                        <div id="stats-weekly" class="stats-chart"></div>
+                    </div>
+
+                    <div class="stats-panel glass-panel">
+                        <div class="stats-panel-head">
+                            <h3>Exercise progress</h3>
+                            <select id="stats-exercise-select" aria-label="Exercise"></select>
+                        </div>
+                        <div id="stats-exercise-chart" class="stats-chart"></div>
+                    </div>
+
+                    <div class="stats-panel glass-panel">
+                        <div class="stats-panel-head">
+                            <h3>Timeline</h3>
+                            <label class="stats-check">
+                                <input type="checkbox" id="stats-show-partial" checked>
+                                <span>Include untimed &amp; unfinished</span>
+                            </label>
+                        </div>
+                        <div id="stats-timeline" class="stats-timeline"></div>
+                        <button id="stats-load-more" class="btn secondary small hidden">Load more</button>
+                    </div>
                 </div>
             </section>
 
@@ -262,6 +319,24 @@
                 </div>
             </div>
             <div id="archive-list" class="history-list"></div>
+        </div>
+    </div>
+
+    <!-- MODAL: EDIT WORKOUT RECORD -->
+    <div id="session-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="session-modal-title">
+        <div class="modal-content glass-panel modal-wide">
+            <div class="modal-header">
+                <h3 id="session-modal-title">Edit Workout</h3>
+                <button id="close-session-modal" class="close-btn"><span class="material-icons-outlined">close</span></button>
+            </div>
+            <div id="session-edit-body" class="session-edit-body"></div>
+            <div class="modal-actions" style="justify-content: space-between;">
+                <button id="delete-session-btn" class="btn danger-outline">Delete</button>
+                <div style="display: flex; gap: 12px;">
+                    <button id="cancel-session-btn" class="btn secondary">Cancel</button>
+                    <button id="save-session-btn" class="btn primary">Save</button>
+                </div>
+            </div>
         </div>
     </div>
 

@@ -6,7 +6,14 @@ $DATA_DIR = __DIR__ . '/data/users/';
 $RATE_FILE = __DIR__ . '/data/ratelimit.json';
 $COOKIE_NAME = 'wt_token';
 $COOKIE_DAYS = 365;
-$MAX_PAYLOAD_BYTES = 1048576; // 1 MB — real payloads are ~13 KB
+$MAX_PAYLOAD_BYTES = 1048576; // 1 MB — real payloads are ~5 KB compact
+
+// The session log is permanent, so it does NOT ride the whole-blob `save`
+// path — that would re-upload every workout ever recorded on each keystroke,
+// and would blow the ~64 KB sendBeacon ceiling that the close-the-tab flush
+// depends on. It syncs incrementally through `action=sessions` instead.
+$MAX_SESSIONS = 20000;      // ~40 years at 3 workouts/week; a runaway backstop
+$MAX_TOMBSTONES = 5000;     // deletions to remember before forgetting the oldest
 
 // Login throttle: a token + PIN pair with no attempt limit can be brute-forced
 // offline-style over the network, and PINs are short by design.
@@ -61,8 +68,10 @@ function readUser($token) {
 function writeUser($token, $userData) {
     $file = userFile($token);
     if (!$file) return false;
-    // Encode before truncating — an encode failure must not wipe the file
-    $json = json_encode($userData, JSON_PRETTY_PRINT);
+    // Encode before truncating — an encode failure must not wipe the file.
+    // No JSON_PRETTY_PRINT: nothing reads this by eye, and the padding tripled
+    // both the file size and the decode cost on every check/load/save.
+    $json = json_encode($userData);
     if ($json === false) return false;
     $fp = fopen($file, 'c');
     if (!$fp) return false;
@@ -74,6 +83,44 @@ function writeUser($token, $userData) {
     flock($fp, LOCK_UN);
     fclose($fp);
     return $written === strlen($json);
+}
+
+// Read-modify-write under ONE exclusive lock.
+//
+// readUser() takes a shared lock and releases it before writeUser() takes its
+// own — fine for `save`, which overwrites wholesale and is last-write-wins by
+// design, but a lost update for anything that merges. Two devices finishing a
+// workout at the same moment would each read the same base and the second
+// write would erase the first's session. $fn receives the decoded user by
+// reference and mutates it in place; its return value is passed back out.
+function updateUserLocked($token, callable $fn) {
+    $file = userFile($token);
+    if (!$file || !file_exists($file)) return null;
+    $fp = fopen($file, 'c+');
+    if (!$fp) return null;
+    flock($fp, LOCK_EX);
+    $content = stream_get_contents($fp);
+    $user = json_decode($content === false ? '' : $content, true);
+    if (!is_array($user)) {
+        flock($fp, LOCK_UN);
+        fclose($fp);
+        return null;
+    }
+    $result = $fn($user);
+    // Encode before truncating — a failure here must not wipe the account
+    $json = json_encode($user);
+    if ($json === false) {
+        flock($fp, LOCK_UN);
+        fclose($fp);
+        return null;
+    }
+    ftruncate($fp, 0);
+    rewind($fp);
+    fwrite($fp, $json);
+    fflush($fp);
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $result;
 }
 
 // Helper: detect if connection is HTTPS (handles proxies)
@@ -365,6 +412,109 @@ switch ($action) {
         }
 
         respond(['name' => $user['name'], 'data' => $user['data']]);
+        break;
+
+    // Sync the workout session log — push changes and pull what's new in one
+    // round trip. Unlike `save`, this MERGES rather than overwrites, so two
+    // devices can each record workouts offline without either erasing the
+    // other. Records are unioned by id; the higher `mod` wins a collision.
+    //
+    // Every stored record carries `_seq`, a counter with a single writer (this
+    // endpoint). Clients pull with `since=<highest _seq seen>`, so incremental
+    // sync never depends on two devices' clocks agreeing — only on this
+    // counter. `since=0` returns everything, which is how a new device starts.
+    case 'sessions':
+        if ($method !== 'POST') respond(['error' => 'POST required'], 405);
+
+        $token = getTokenFromCookie();
+        if (!$token || !validToken($token)) {
+            respond(['error' => 'Not authenticated'], 401);
+        }
+
+        $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) {
+            respond(['error' => 'Invalid JSON body'], 400);
+        }
+        $inSessions = is_array($input['sessions'] ?? null) ? $input['sessions'] : [];
+        $inDeleted  = is_array($input['deleted'] ?? null) ? $input['deleted'] : [];
+        $since = isset($input['since']) && is_numeric($input['since']) ? (int)$input['since'] : 0;
+
+        $out = updateUserLocked($token, function (&$user) use ($inSessions, $inDeleted, $since, $MAX_SESSIONS, $MAX_TOMBSTONES) {
+            $log      = is_array($user['sessions'] ?? null) ? $user['sessions'] : [];
+            $sessions = is_array($log['sessions'] ?? null) ? $log['sessions'] : [];
+            $deleted  = is_array($log['deleted'] ?? null) ? $log['deleted'] : [];
+            $seq      = (int)($log['seq'] ?? 0);
+
+            $byId = [];
+            foreach ($sessions as $s) {
+                if (is_array($s) && isset($s['id']) && is_string($s['id'])) $byId[$s['id']] = $s;
+            }
+            $tombById = [];
+            foreach ($deleted as $t) {
+                if (is_array($t) && isset($t['id']) && is_string($t['id'])) $tombById[$t['id']] = $t;
+            }
+
+            // Tombstones first: a delete beats any copy of that session, so a
+            // device that still holds it can't resurrect it on its next push.
+            foreach ($inDeleted as $t) {
+                if (!is_array($t) || !isset($t['id']) || !is_string($t['id'])) continue;
+                $id = $t['id'];
+                unset($byId[$id]);
+                if (isset($tombById[$id])) continue;
+                $seq++;
+                $tombById[$id] = ['id' => $id, 'at' => (int)($t['at'] ?? 0), '_seq' => $seq];
+            }
+
+            foreach ($inSessions as $s) {
+                if (!is_array($s) || !isset($s['id']) || !is_string($s['id'])) continue;
+                $id = $s['id'];
+                if (isset($tombById[$id])) continue;
+                $mod = (int)($s['mod'] ?? 0);
+                // Only a strictly newer edit replaces what's stored, so a
+                // re-push of an unchanged record is a no-op and doesn't churn
+                // _seq (which would re-send it to every other device).
+                if (isset($byId[$id]) && (int)($byId[$id]['mod'] ?? 0) >= $mod) continue;
+                $seq++;
+                $s['_seq'] = $seq;
+                $byId[$id] = $s;
+            }
+
+            // Backstops. Oldest workouts go first; oldest deletions are
+            // forgotten once no device could still be holding that session.
+            if (count($byId) > $MAX_SESSIONS) {
+                uasort($byId, function ($a, $b) { return (int)($a['end'] ?? 0) <=> (int)($b['end'] ?? 0); });
+                $byId = array_slice($byId, count($byId) - $MAX_SESSIONS, null, true);
+            }
+            if (count($tombById) > $MAX_TOMBSTONES) {
+                uasort($tombById, function ($a, $b) { return (int)($a['_seq'] ?? 0) <=> (int)($b['_seq'] ?? 0); });
+                $tombById = array_slice($tombById, count($tombById) - $MAX_TOMBSTONES, null, true);
+            }
+
+            $user['sessions'] = [
+                'v'        => 1,
+                'seq'      => $seq,
+                'sessions' => array_values($byId),
+                'deleted'  => array_values($tombById),
+            ];
+
+            $newer = function ($rows) use ($since) {
+                $out = [];
+                foreach ($rows as $r) {
+                    if ((int)($r['_seq'] ?? 0) > $since) $out[] = $r;
+                }
+                return $out;
+            };
+            return [
+                'sessions' => $newer(array_values($byId)),
+                'deleted'  => $newer(array_values($tombById)),
+                'seq'      => $seq,
+            ];
+        });
+
+        if ($out === null) {
+            respond(['error' => 'User not found'], 404);
+        }
+        respond(['ok' => true] + $out);
         break;
 
     // Logout (clear cookie)
