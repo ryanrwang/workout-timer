@@ -156,7 +156,7 @@ function flushPendingSync() {
 
     // Sessions ride their own endpoint and only carry what changed, so this
     // stays a few hundred bytes even after years of training.
-    if (_pendingSessions.size || _pendingDeleted.size) {
+    if (hasPendingSessionWork()) {
         clearTimeout(SESSION_SYNC.timeout);
         SESSION_SYNC.timeout = null;
         const push = JSON.stringify(buildSessionPush());
@@ -503,6 +503,7 @@ function loadSessionLog() {
     _pendingSessions = new Set(Array.isArray(pending) ? pending : []);
     _pendingDeleted = new Set(Array.isArray(pendingDeleted) ? pendingDeleted : []);
     sortSessions();
+    prunePendingIds();
 }
 
 // Persist without queuing a sync — for applying what the server just sent back.
@@ -663,6 +664,11 @@ function deleteSession(id) {
     const i = STATE.sessions.findIndex(s => s.id === id);
     if (i === -1) return false;
     STATE.sessions.splice(i, 1);
+    // Drop any queued push for it. buildSessionPush resolves ids against
+    // STATE.sessions, so an id with no session behind it can never be sent and
+    // never cleared — it would sit in the queue forever and keep the sync
+    // scheduler rescheduling itself.
+    _pendingSessions.delete(id);
     // A tombstone, not just a removal: another device still holding this
     // record would push it straight back on its next sync.
     if (!STATE.deletedSessions.some(t => t.id === id)) {
@@ -703,6 +709,19 @@ function mergeSessionLog(incomingSessions, incomingDeleted) {
     STATE.sessions = [...byId.values()];
     STATE.deletedSessions = [...tombs.values()];
     sortSessions();
+    prunePendingIds();
+}
+
+// Drop queued ids with no record behind them. A session deleted on another
+// device disappears here via its tombstone, and any push still queued for it
+// could then never be sent nor cleared — it would sit in the queue for good,
+// keeping the sync scheduler rescheduling itself. Cheap, and makes the queue
+// self-healing whatever removed the record.
+function prunePendingIds() {
+    const live = new Set(STATE.sessions.map(s => s.id));
+    _pendingSessions.forEach(id => { if (!live.has(id)) _pendingSessions.delete(id); });
+    const tombs = new Set(STATE.deletedSessions.map(t => t.id));
+    _pendingDeleted.forEach(id => { if (!tombs.has(id)) _pendingDeleted.delete(id); });
 }
 
 // --- MIGRATION ---
@@ -900,9 +919,16 @@ function monthKey(date) {
 
 const SESSION_SYNC = { timeout: null, inFlight: false };
 
+// Whether there is anything a push could actually carry. Asking the queue's
+// size instead would count ids that no longer resolve to a record.
+function hasPendingSessionWork() {
+    const push = buildSessionPush();
+    return push.sessions.length > 0 || push.deleted.length > 0;
+}
+
 function debouncedSessionSync() {
     if (!SYNC.enabled) return;
-    if (!_pendingSessions.size && !_pendingDeleted.size) return;
+    if (!hasPendingSessionWork()) return;
     clearTimeout(SESSION_SYNC.timeout);
     SESSION_SYNC.timeout = setTimeout(() => {
         SESSION_SYNC.timeout = null;
@@ -910,10 +936,16 @@ function debouncedSessionSync() {
     }, 800);
 }
 
+// Pushed in batches. Normal use queues one session at a time, but relinking an
+// account marks the whole log pending, and a lifetime of workouts in one POST
+// would exceed the server's 1 MB cap and stall sync permanently. 150 records is
+// ~120 KB — comfortably inside the limit, and inside the beacon ceiling too.
+const SESSION_PUSH_LIMIT = 150;
+
 function buildSessionPush() {
     return {
-        sessions: STATE.sessions.filter(s => _pendingSessions.has(s.id)),
-        deleted: STATE.deletedSessions.filter(t => _pendingDeleted.has(t.id)),
+        sessions: STATE.sessions.filter(s => _pendingSessions.has(s.id)).slice(0, SESSION_PUSH_LIMIT),
+        deleted: STATE.deletedSessions.filter(t => _pendingDeleted.has(t.id)).slice(0, SESSION_PUSH_LIMIT),
         since: _sessionSeq
     };
 }
@@ -943,6 +975,8 @@ async function syncSessions() {
     } finally {
         SESSION_SYNC.inFlight = false;
     }
+    // More than one batch was queued — keep going until the backlog drains
+    if (hasPendingSessionWork()) debouncedSessionSync();
 }
 
 // Switching accounts invalidates the pull cursor — _seq counts per account, so
