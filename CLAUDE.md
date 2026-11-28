@@ -74,6 +74,7 @@ Vanilla JS/CSS/HTML workout routine manager with timer, drag-and-drop, and optio
 - **No build process** — all files are served directly. Do not introduce bundlers, transpilers, or package managers.
 - **Never modify `data/users/*.json`** — these are live user data files, excluded from git and deploys.
 - **Never remove `.htaccess` files** — root handles auth header passthrough; `data/.htaccess` blocks direct file access.
+- **Keep `RewriteOptions Inherit` in the root `.htaccess`** — turning on `RewriteEngine` here replaces the site root's rewrite rules, so without it the site-wide redirect to `https://www.` never runs for this app (found in the 14 Oct 2026 audit). Inherited rules run after this file's own, so the Authorization passthrough still applies first.
 - **Keep single-file architecture** — all JS lives in `script.js`, all CSS in `style.css`. Do not split into modules.
 - **localStorage keys are API** — changing key names (`workoutTimerData`, `workoutProgress_{id}`, `workoutSessions`, `syncToken`, `syncName`, `workoutAudioMuted`, `statsUnit`) breaks existing users' data.
 - **Committing a session is an upsert, never an append.** `commitSession(group, how)` is the ONE seam between live progress and the log. It stamps `sessionId` onto the progress snapshot (and onto `STATE.activeWorkout`, or `saveWorkoutProgress` drops it), so every path that can fire twice for one workout updates a single record. Commit points: `finishWorkout`, `completeRoutineProgress`, `startWorkout` on a non-resumable snapshot, reset one/all, archive delete, and the `sweepStaleProgress` init pass. Two guards protect it: `baselineSets` (a run that adds nothing to what it inherited isn't a workout) and `HOW_RANK` (a bookkeeping commit must not relabel a deliberate `finish` as `auto`).
@@ -93,3 +94,4 @@ Vanilla JS/CSS/HTML workout routine manager with timer, drag-and-drop, and optio
 - Target: `./apps/workout/` on Bluehost
 - Excludes: `.git*`, `data/users/**`
 - Secrets: `FTP_SERVER`, `FTP_USERNAME`, `FTP_PASSWORD`
+- **After any `.htaccess` change:** `http://www.ryanrwang.com/apps/workout/` and `https://ryanrwang.com/apps/workout/` should both return `301` to `https://www.<same host>/apps/workout/`, and login, sync (including `sendBeacon` on page hide) and `api.php` should still work.

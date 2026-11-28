@@ -1,5 +1,7 @@
 # Pass Authorization header to PHP (Apache strips it by default)
 RewriteEngine On
+# Rewrite rules here replace the root ones, so pull in the site-wide HTTPS redirect
+RewriteOptions Inherit
 RewriteCond %{HTTP:Authorization} .
 RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]
 
