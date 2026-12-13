@@ -1587,6 +1587,36 @@ select:focus {
     font-size: 1.3rem;
 }
 
+.sync-code-field {
+    font-family: monospace !important;
+    letter-spacing: 0.08em;
+}
+
+.sync-code-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.sync-code-display {
+    flex: 1;
+    padding: 10px 14px;
+    background: rgba(var(--surface-rgb), 0.08);
+    border: var(--glass-border);
+    border-radius: 10px;
+    color: var(--text-main);
+    font-family: monospace;
+    font-size: 1.15rem;
+    letter-spacing: 0.08em;
+    text-align: center;
+    user-select: all;
+}
+
+.sync-code-hint {
+    color: var(--text-muted);
+    font-size: 0.8rem;
+}
+
 .sync-error {
     color: var(--danger);
     font-size: 0.85rem;

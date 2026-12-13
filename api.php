@@ -25,6 +25,14 @@ $LOGIN_WINDOW = 900;         // 15 minutes
 $REGISTER_MAX_PER_IP = 10;
 $REGISTER_WINDOW = 3600;     // 1 hour
 
+// Access codes: the whole login. "abc-def-ghk" — nine letters from 23 (no i, l
+// or o, which read as 1, I and 0), ~1.8 trillion codes. With the per-IP limit
+// below, guessing one would take longer than the host will exist.
+// codes.json maps code => token; it lives in data/, which .htaccess blocks.
+$CODE_FILE = __DIR__ . '/data/codes.json';
+$CODE_LETTERS = 'abcdefghjkmnpqrstuvwxyz';
+$CODE_LOGIN_MAX_PER_IP = 20; // wrong codes from one address per $LOGIN_WINDOW
+
 // Ensure data directory exists
 if (!is_dir($DATA_DIR)) {
     mkdir($DATA_DIR, 0755, true);
@@ -107,12 +115,13 @@ function updateUserLocked($token, callable $fn) {
         return null;
     }
     $result = $fn($user);
-    // Encode before truncating — a failure here must not wipe the account
+    // Encode before truncating — a failure here must not wipe the account.
+    // Unchanged (a poll that pushed nothing): skip the rewrite.
     $json = json_encode($user);
-    if ($json === false) {
+    if ($json === false || $json === $content) {
         flock($fp, LOCK_UN);
         fclose($fp);
-        return null;
+        return $json === false ? null : $result;
     }
     ftruncate($fp, 0);
     rewind($fp);
@@ -121,6 +130,90 @@ function updateUserLocked($token, callable $fn) {
     flock($fp, LOCK_UN);
     fclose($fp);
     return $result;
+}
+
+// --- ACCESS CODES ---
+
+// Accepts any case, spaces or dashes; returns "abc-def-ghk" or false.
+function normalizeCode($raw) {
+    global $CODE_LETTERS;
+    if (!is_string($raw)) return false;
+    $s = preg_replace('/[^a-z]/', '', strtolower($raw));
+    if (strlen($s) !== 9 || strspn($s, $CODE_LETTERS) !== 9) return false;
+    return substr($s, 0, 3) . '-' . substr($s, 3, 3) . '-' . substr($s, 6, 3);
+}
+
+function randomCode() {
+    global $CODE_LETTERS;
+    // Checked across the dashes too, since people read the code as one run
+    $blocked = ['fuk', 'fuc', 'fck', 'sex', 'ass', 'cum', 'tit', 'fag', 'nig',
+                'dik', 'dck', 'cnt', 'kkk', 'jew', 'gay', 'wtf', 'pus', 'rap',
+                'nazi', 'shat', 'shit', 'cunt', 'piss', 'porn', 'twat', 'wank'];
+    $max = strlen($CODE_LETTERS) - 1;
+    do {
+        $s = '';
+        for ($i = 0; $i < 9; $i++) $s .= $CODE_LETTERS[random_int(0, $max)];
+        $bad = false;
+        foreach ($blocked as $w) {
+            if (strpos($s, $w) !== false) { $bad = true; break; }
+        }
+    } while ($bad);
+    return substr($s, 0, 3) . '-' . substr($s, 3, 3) . '-' . substr($s, 6, 3);
+}
+
+// Run $fn against the code index under an exclusive lock and persist it.
+// Unlike the rate limiter this can't fail open: returns null when the index
+// can't be opened, and callers treat that as a server error.
+function withCodeIndex(callable $fn) {
+    global $CODE_FILE;
+    $fp = @fopen($CODE_FILE, 'c+');
+    if (!$fp) return null;
+    flock($fp, LOCK_EX);
+    $raw = stream_get_contents($fp);
+    $index = json_decode($raw === false ? '' : $raw, true);
+    if (!is_array($index)) $index = [];
+    $before = $index;
+    $result = $fn($index);
+    if ($index !== $before) {
+        $json = json_encode($index);
+        if ($json !== false) {
+            ftruncate($fp, 0);
+            rewind($fp);
+            fwrite($fp, $json);
+            fflush($fp);
+        }
+    }
+    flock($fp, LOCK_UN);
+    fclose($fp);
+    return $result;
+}
+
+// Give $token a fresh code, retiring $oldCode. Returns the code or null.
+function issueCode($token, $oldCode = null) {
+    return withCodeIndex(function (&$index) use ($token, $oldCode) {
+        do { $code = randomCode(); } while (isset($index[$code]));
+        if (is_string($oldCode) && ($index[$oldCode] ?? null) === $token) unset($index[$oldCode]);
+        $index[$code] = $token;
+        return $code;
+    });
+}
+
+function tokenForCode($code) {
+    return withCodeIndex(function (&$index) use ($code) {
+        return $index[$code] ?? false;
+    });
+}
+
+// Accounts made before access codes get one the first time they're seen.
+// Lock order is always user file, then index — never the other way round.
+function ensureCode($token, $user) {
+    if (isset($user['code']) && is_string($user['code'])) return $user['code'];
+    return updateUserLocked($token, function (&$u) use ($token) {
+        if (isset($u['code']) && is_string($u['code'])) return $u['code'];
+        $code = issueCode($token);
+        if ($code) $u['code'] = $code;
+        return $code;
+    });
 }
 
 // Helper: detect if connection is HTTPS (handles proxies)
@@ -271,31 +364,28 @@ switch ($action) {
         if (!is_array($input)) {
             respond(['error' => 'Invalid JSON body'], 400);
         }
+        // The name is optional and no longer shown — older cached clients
+        // still send one, so keep whatever arrives (trimmed to 50 chars).
         $name = $input['name'] ?? '';
-        $pin = $input['pin'] ?? '';
-        if (!is_string($name) || !is_string($pin)) {
-            respond(['error' => 'Invalid input'], 400);
-        }
-        $name = trim($name);
+        $name = is_string($name) ? substr(trim($name), 0, 50) : '';
 
-        if ($name === '' || strlen($name) > 50) {
-            respond(['error' => 'Name required (max 50 chars)'], 400);
-        }
-        if (strlen($pin) < 4) {
-            respond(['error' => 'PIN must be at least 4 characters'], 400);
-        }
-
-        // Generate unique token
+        // Generate unique token. It stays the account's internal id and the
+        // auth cookie; the access code is what people see and type.
         $token = bin2hex(random_bytes(16));
+        $code = issueCode($token);
+        if (!$code) {
+            respond(['error' => 'Failed to create user'], 500);
+        }
 
         $userData = [
             'name' => $name,
-            'pin_hash' => password_hash($pin, PASSWORD_BCRYPT),
+            'code' => $code,
             'created' => date('c'),
             'data' => null
         ];
 
         if (!writeUser($token, $userData)) {
+            withCodeIndex(function (&$index) use ($code) { unset($index[$code]); });
             respond(['error' => 'Failed to create user'], 500);
         }
 
@@ -304,10 +394,63 @@ switch ($action) {
         rateHit($regKey, $REGISTER_WINDOW);
 
         setTokenCookie($token);
-        respond(['token' => $token, 'name' => $name]);
+        respond(['token' => $token, 'name' => $name, 'code' => $code]);
         break;
 
-    // Login with token + PIN (for new devices)
+    // Sign in with an access code — the normal way onto a new device
+    case 'code-login':
+        if ($method !== 'POST') respond(['error' => 'POST required'], 405);
+
+        $input = json_decode(file_get_contents('php://input'), true);
+        if (!is_array($input)) {
+            respond(['error' => 'Invalid JSON body'], 400);
+        }
+        $code = normalizeCode($input['code'] ?? '');
+        if (!$code) {
+            respond(['error' => 'Codes are 9 letters, like abc-def-ghk'], 400);
+        }
+
+        // Per-IP only: there's no account to count against until a code
+        // matches. Checked first so a blocked caller learns nothing.
+        $ipKey = rateKey(['code-login-ip', clientIp()]);
+        if (rateBlocked($ipKey, $CODE_LOGIN_MAX_PER_IP)) {
+            respond(['error' => 'Too many attempts. Try again in 15 minutes.'], 429);
+        }
+
+        $token = tokenForCode($code);
+        if ($token === null) {
+            respond(['error' => 'Server error, try again'], 500);
+        }
+        $user = $token ? readUser($token) : false;
+        if (!$user) {
+            rateHit($ipKey, $LOGIN_WINDOW);
+            respond(['error' => 'No account has that code'], 404);
+        }
+
+        setTokenCookie($token);
+        respond(['token' => $token, 'name' => $user['name'], 'code' => $code]);
+        break;
+
+    // Replace the access code, for when someone else has seen it
+    case 'newcode':
+        if ($method !== 'POST') respond(['error' => 'POST required'], 405);
+
+        $token = getTokenFromCookie();
+        if (!$token || !validToken($token)) {
+            respond(['error' => 'Not authenticated'], 401);
+        }
+        $code = updateUserLocked($token, function (&$u) use ($token) {
+            $new = issueCode($token, $u['code'] ?? null);
+            if ($new) $u['code'] = $new;
+            return $new ?: false;
+        });
+        if ($code === null) respond(['error' => 'User not found'], 404);
+        if ($code === false) respond(['error' => 'Server error, try again'], 500);
+        respond(['code' => $code]);
+        break;
+
+    // Login with token + PIN — the old device links (?u=<token>). Kept so
+    // those keep working; new accounts have no PIN and sign in by code.
     case 'login':
         if ($method !== 'POST') respond(['error' => 'POST required'], 405);
 
@@ -353,7 +496,7 @@ switch ($action) {
         rateClear($tokenKey);
 
         setTokenCookie($token);
-        respond(['name' => $user['name']]);
+        respond(['name' => $user['name'], 'code' => ensureCode($token, $user)]);
         break;
 
     // Check if current cookie is valid
@@ -368,7 +511,7 @@ switch ($action) {
             respond(['error' => 'User not found'], 404);
         }
 
-        respond(['name' => $user['name'], 'token' => $token]);
+        respond(['name' => $user['name'], 'token' => $token, 'code' => ensureCode($token, $user)]);
         break;
 
     // Save user data
@@ -380,22 +523,35 @@ switch ($action) {
             respond(['error' => 'Not authenticated'], 401);
         }
 
-        $user = readUser($token);
-        if (!$user) {
-            respond(['error' => 'User not found'], 404);
-        }
-
         $input = json_decode(file_get_contents('php://input'), true);
-        if ($input === null) {
+        if (!is_array($input)) {
             respond(['error' => 'Invalid JSON body'], 400);
         }
 
-        $user['data'] = $input;
+        // `base` is the server copy's updatedAt as the client last saw it. If
+        // the server has moved on since (another device saved), this upload
+        // was built from a stale copy and would erase that device's work —
+        // refuse it and hand back the newer copy to merge. Clients that send
+        // no base (older cached builds) keep the old last-write-wins.
+        $base = isset($_GET['base']) && is_numeric($_GET['base']) ? (int)$_GET['base'] : null;
 
-        if (!writeUser($token, $user)) {
-            respond(['error' => 'Failed to save'], 500);
+        // Under the same lock as `sessions`: a read here and a write later
+        // would put back a session log that a concurrent finish just added to.
+        $out = updateUserLocked($token, function (&$user) use ($input, $base) {
+            $current = is_array($user['data'] ?? null) ? (int)($user['data']['updatedAt'] ?? 0) : 0;
+            if ($base !== null && $current !== 0 && $current !== $base) {
+                return ['conflict' => true, 'data' => $user['data']];
+            }
+            $user['data'] = $input;
+            return ['ok' => true];
+        });
+
+        if ($out === null) {
+            respond(['error' => 'User not found'], 404);
         }
-
+        if (!empty($out['conflict'])) {
+            respond(['error' => 'Server copy is newer', 'data' => $out['data']], 409);
+        }
         respond(['ok' => true]);
         break;
 
@@ -409,6 +565,14 @@ switch ($action) {
         $user = readUser($token);
         if (!$user) {
             respond(['error' => 'User not found'], 404);
+        }
+
+        // Polled every few seconds while the app is open, so answer "nothing
+        // new" without shipping the whole blob back.
+        $since = isset($_GET['since']) && is_numeric($_GET['since']) ? (int)$_GET['since'] : null;
+        $current = is_array($user['data'] ?? null) ? (int)($user['data']['updatedAt'] ?? 0) : 0;
+        if ($since !== null && $current === $since) {
+            respond(['unchanged' => true]);
         }
 
         respond(['name' => $user['name'], 'data' => $user['data']]);

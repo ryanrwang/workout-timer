@@ -23,4 +23,5 @@ jobs:
             **/.git*/**
             data/users/**
             data/ratelimit.json
+            data/codes.json
             CLAUDE.md
