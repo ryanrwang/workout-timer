@@ -350,40 +350,49 @@
 
             <!-- Not logged in -->
             <div id="sync-guest" class="sync-section">
-                <p style="color: var(--text-muted); font-size: 0.9rem;">Sync your data across devices. Create an account or link an existing one.</p>
+                <p style="color: var(--text-muted); font-size: 0.9rem;">Sync your data across devices. Sign in with your access code, or create an account to get one.</p>
 
                 <div class="sync-form-group">
-                    <label>Display Name</label>
-                    <input type="text" id="sync-name" placeholder="e.g. John" maxlength="50">
+                    <label for="sync-code-input">Access Code</label>
+                    <input type="text" id="sync-code-input" class="sync-code-field" placeholder="abc-def-ghk" maxlength="20"
+                        autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
                 </div>
-                <div class="sync-form-group">
-                    <label>PIN (4+ characters)</label>
-                    <input type="password" id="sync-pin" placeholder="e.g. 1234" minlength="4">
-                </div>
-                <button id="sync-register-btn" class="btn primary" style="width:100%;">Create Account</button>
+                <button id="sync-code-login-btn" class="btn primary" style="width:100%;">Sign In</button>
 
-                <div class="sync-divider"><span>or link existing account</span></div>
+                <div class="sync-divider"><span>new here?</span></div>
 
-                <div class="sync-form-group">
-                    <label>Device Link / Token</label>
-                    <input type="text" id="sync-token-input" placeholder="Paste your device link or token">
+                <button id="sync-register-btn" class="btn outline" style="width:100%;">Create Account</button>
+
+                <!-- Old device links (?u=<token>) still sign in with token + PIN.
+                     Hidden unless the page was opened from one. -->
+                <div id="sync-legacy" class="sync-section hidden">
+                    <div class="sync-divider"><span>old device link</span></div>
+                    <input type="hidden" id="sync-token-input">
+                    <div class="sync-form-group">
+                        <label for="sync-login-pin">PIN</label>
+                        <input type="password" id="sync-login-pin" placeholder="Enter your PIN">
+                    </div>
+                    <button id="sync-login-btn" class="btn outline" style="width:100%;">Link This Device</button>
                 </div>
-                <div class="sync-form-group">
-                    <label>PIN</label>
-                    <input type="password" id="sync-login-pin" placeholder="Enter your PIN">
-                </div>
-                <button id="sync-login-btn" class="btn outline" style="width:100%;">Link This Device</button>
             </div>
 
             <!-- Logged in -->
             <div id="sync-logged-in" class="sync-section hidden">
                 <div class="sync-status-badge">
                     <span class="material-icons-outlined">cloud_done</span>
-                    <span>Synced as <strong id="sync-display-name"></strong></span>
+                    <span>Synced</span>
+                </div>
+                <div class="sync-form-group">
+                    <label>Your Access Code</label>
+                    <div class="sync-code-row">
+                        <code id="sync-code-display" class="sync-code-display"></code>
+                        <button id="sync-copy-code" class="btn primary">Copy</button>
+                    </div>
+                    <p class="sync-code-hint">Save this code somewhere safe. It's how you sign in on any device.</p>
                 </div>
                 <div class="backup-actions">
-                    <button id="sync-copy-link" class="btn primary">Copy Device Link</button>
                     <button id="sync-now-btn" class="btn outline">Sync Now</button>
+                    <button id="sync-new-code" class="btn outline">New Code</button>
                 </div>
                 <button id="sync-logout-btn" class="link-btn danger" style="margin-top: 12px;">Log Out</button>
             </div>

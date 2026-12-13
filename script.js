@@ -12,6 +12,10 @@ const STATE = {
     // Epoch ms of the last local mutation. Sync compares this against the
     // server's copy so a stale server snapshot can't clobber newer local work.
     updatedAt: 0,
+    // groupId -> epoch ms its saved progress was cleared (reset, routine
+    // deleted). Without it a merge can't tell "cleared here" from "never
+    // existed here", and the other device's older snapshot would come back.
+    progressCleared: {},
 };
 
 // Date.now() alone collides when two items are created in the same
@@ -33,11 +37,22 @@ const MAX_SYNC_BYTES = 1048576;
 const SYNC = {
     token: null,
     name: null,
+    code: null,        // access code, shown in Cloud Sync — the login for other devices
     enabled: false,
     _saveTimeout: null,
     _dirty: false,     // unsaved local changes the server hasn't acknowledged
     _inFlight: false,  // a syncSave fetch is currently running
+    _pulling: false,   // a background syncPull is running
+    // Persisted in `syncState` (see loadSyncState):
+    serverAt: null,    // the server copy's updatedAt as this device last saw it
+    mainEdited: false, // routines/archive/history changed here since the last confirmed save
+    known: false,      // syncState existed — false on a device's first run of this build
 };
+
+// How often an open, visible app checks for changes made on another device.
+const SYNC_POLL_MS = 15000;
+// Cleared-progress markers only need to outlive any device's stale snapshot.
+const PROGRESS_CLEARED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 // --- DOM ELEMENTS ---
 const views = {
@@ -110,7 +125,6 @@ const syncIndicator = document.getElementById('sync-indicator');
 const syncModal = document.getElementById('sync-modal');
 const syncGuestSection = document.getElementById('sync-guest');
 const syncLoggedInSection = document.getElementById('sync-logged-in');
-const syncDisplayName = document.getElementById('sync-display-name');
 const syncError = document.getElementById('sync-error');
 
 // --- INIT & PERSISTENCE ---
@@ -148,7 +162,10 @@ function flushPendingSync() {
         SYNC._dirty = false;
         SYNC._inFlight = false;
         const payload = JSON.stringify(buildSyncPayload());
-        if (!navigator.sendBeacon(beaconUrl('save'), payload)) {
+        // No response comes back, so a stale beacon is just refused; the next
+        // pull sees the server moved on and merges instead
+        const saveUrl = beaconUrl('save') + (SYNC.serverAt !== null ? '&base=' + SYNC.serverAt : '');
+        if (!navigator.sendBeacon(saveUrl, payload)) {
             SYNC._dirty = true; // retry on next change rather than dropping it
             console.warn('Sync flush refused by the browser (payload ' + payload.length + ' bytes) — changes kept for the next save.');
         }
@@ -289,8 +306,32 @@ function loadData() {
             STATE.archived = parsed.archived || [];
             STATE.history = parsed.history || [];
             STATE.updatedAt = parsed.updatedAt || 0;
+            STATE.progressCleared = (parsed.progressCleared && typeof parsed.progressCleared === 'object') ? parsed.progressCleared : {};
         }
     }
+    loadSyncState();
+}
+
+function loadSyncState() {
+    try {
+        const s = JSON.parse(localStorage.getItem('syncState'));
+        if (s && typeof s === 'object') {
+            SYNC.serverAt = typeof s.serverAt === 'number' ? s.serverAt : null;
+            SYNC.mainEdited = !!s.mainEdited;
+            SYNC.known = true;
+        }
+    } catch (e) { /* missing or corrupt — treated as a first run */ }
+}
+
+function persistSyncState() {
+    SYNC.known = true;
+    safeSetItem('syncState', JSON.stringify({ serverAt: SYNC.serverAt, mainEdited: SYNC.mainEdited }));
+}
+
+// Local changes the server hasn't confirmed. updatedAt moves on every local
+// change and is set to the server's value whenever the two agree.
+function hasUnsyncedLocal() {
+    return SYNC.serverAt === null || STATE.updatedAt !== SYNC.serverAt;
 }
 
 // Write the blob as it stands, leaving updatedAt alone. Bookkeeping writes use
@@ -301,12 +342,17 @@ function persistData() {
         groups: STATE.groups,
         archived: STATE.archived,
         history: STATE.history,
+        progressCleared: STATE.progressCleared,
         updatedAt: STATE.updatedAt
     }));
 }
 
 function saveData() {
     STATE.updatedAt = Date.now();
+    if (!SYNC.mainEdited) {
+        SYNC.mainEdited = true;
+        persistSyncState();
+    }
     persistData();
     debouncedSyncSave();
 }
@@ -325,13 +371,17 @@ function saveWorkoutProgress() {
     // bar this run has to clear, so redoing that work still counts as a session.
     const doneNow = completedSets.reduce((n, a) => n + (a ? a.length : 0), 0);
     STATE.activeWorkout.baselineSets = Math.min(STATE.activeWorkout.baselineSets || 0, doneNow);
+    const timestamp = Date.now();
+    // What this device last wrote — a synced snapshot newer than this came
+    // from the other device, and the open workout follows it
+    STATE.activeWorkout.savedAt = timestamp;
     safeSetItem('workoutProgress_' + group.id, JSON.stringify({
         exIndex, setIndex, startedAt, completedSets, completedRests, completedSetDurations, completedRestDurations,
         // Carried through so a write while the workout is still live can't drop
         // the commit marker and cause the session to be logged a second time
         sessionId: sessionId || null,
         baselineSets: STATE.activeWorkout.baselineSets,
-        timestamp: Date.now()
+        timestamp
     }));
     touchUpdatedAt();
     debouncedSyncSave();
@@ -351,6 +401,11 @@ function loadWorkoutProgress(groupId) {
 
 function clearWorkoutProgress(groupId) {
     localStorage.removeItem('workoutProgress_' + groupId);
+    const now = Date.now();
+    STATE.progressCleared[groupId] = now;
+    Object.keys(STATE.progressCleared).forEach(id => {
+        if (now - STATE.progressCleared[id] > PROGRESS_CLEARED_TTL_MS) delete STATE.progressCleared[id];
+    });
     touchUpdatedAt();
     debouncedSyncSave();
 }
@@ -2002,7 +2057,10 @@ window.startWorkout = (groupId, skipHash) => {
         completedSets: progress.completedSets,
         completedRests: progress.completedRests,
         completedSetDurations: progress.completedSetDurations,
-        completedRestDurations: progress.completedRestDurations
+        completedRestDurations: progress.completedRestDurations,
+        // Sync uses these to tell the other device's newer work from ours
+        savedAt: saved ? (saved.timestamp || 0) : 0,
+        openedAt: Date.now()
     };
 
     startWorkoutTimer();
@@ -2852,6 +2910,8 @@ exportBtn.addEventListener('click', () => {
         archived: STATE.archived,
         history: STATE.history,
         progress: progress,
+        // The sync login, so a backup is also a way back into the account
+        syncCode: SYNC.code || undefined,
         // Without this a backup would omit your entire training record, which
         // is the one part of the data that can't be reconstructed
         sessions: {
@@ -3248,9 +3308,22 @@ function saveSyncToken(token, name) {
         if (name) document.cookie = 'wt_sync_name=' + encodeURIComponent(name) + ';path=/;max-age=' + (365 * 86400) + ';samesite=Lax';
     }
 }
+// The access code is only for showing and backing up — auth still rides the
+// token. Kept locally so it shows while the server is unreachable.
+function setSyncCode(code) {
+    if (!code) return;
+    SYNC.code = code;
+    safeSetItem('syncCode', code);
+    document.getElementById('sync-code-display').textContent = code;
+}
 function clearSyncToken() {
     localStorage.removeItem('syncToken');
     localStorage.removeItem('syncName');
+    localStorage.removeItem('syncCode');
+    localStorage.removeItem('syncState');
+    SYNC.serverAt = null;
+    SYNC.mainEdited = false;
+    SYNC.known = false;
     document.cookie = 'wt_sync_token=;path=/;max-age=0';
     document.cookie = 'wt_sync_name=;path=/;max-age=0';
 }
@@ -3285,7 +3358,7 @@ function updateSyncUI() {
         syncIndicator.classList.remove('hidden');
         syncGuestSection.classList.add('hidden');
         syncLoggedInSection.classList.remove('hidden');
-        syncDisplayName.textContent = SYNC.name;
+        document.getElementById('sync-code-display').textContent = SYNC.code || '…';
     } else {
         syncIndicator.classList.add('hidden');
         syncGuestSection.classList.remove('hidden');
@@ -3333,51 +3406,36 @@ function buildSyncPayload() {
         archived: STATE.archived,
         history: STATE.history,
         progress: progress,
+        progressCleared: STATE.progressCleared,
         updatedAt: STATE.updatedAt
     };
 }
 
-// `force` = the user explicitly asked for the server's copy (Link This Device).
-function applySyncData(data, force) {
-    if (!data) return;
-
-    // Only overwrite if server actually has data; don't nuke local data with empty server state
-    const hasServerData = (data.groups && data.groups.length > 0) ||
-                          (data.archived && data.archived.length > 0) ||
-                          (data.history && data.history.length > 0);
-    const hasLocalData = STATE.groups.length > 0 || STATE.archived.length > 0 || STATE.history.length > 0;
-
-    if (!hasServerData && hasLocalData) {
-        // Server is empty but we have local data — push local to server instead of wiping
-        debouncedSyncSave();
-        return;
-    }
-
-    // A startup pull must not discard newer local work. The realistic case is
-    // finishing a workout offline: the debounced save never reached the server,
-    // so the server still holds an older snapshot. Push local instead.
-    // Legacy server data has no updatedAt (reads as 0) and loses to any local
-    // change, which is the safe direction — nothing local is destroyed.
-    const serverUpdatedAt = typeof data.updatedAt === 'number' ? data.updatedAt : 0;
-    if (!force && hasLocalData && STATE.updatedAt > serverUpdatedAt) {
-        console.warn('Local data is newer than the server copy — pushing local instead of overwriting.');
-        debouncedSyncSave();
-        return;
-    }
-
-    // Migrate older server data: seed betweenRest from legacy globalRest
-    // (mirrors the import migration so synced + imported data behave alike)
-    STATE.groups = (data.groups || []).map(g => ({
+// Groups arriving from the server or a backup may predate per-exercise
+// betweenRest: seed it from the legacy globalRest.
+function migrateGroups(groups) {
+    return (groups || []).map(g => ({
         ...g,
         exercises: (g.exercises || []).map(ex => ({
             ...ex,
             betweenRest: ex.betweenRest ?? (parseInt(g.globalRest) || 120)
         }))
     }));
+}
+
+function markSynced(serverAt) {
+    SYNC.serverAt = serverAt;
+    if (STATE.updatedAt === serverAt) SYNC.mainEdited = false;
+    persistSyncState();
+}
+
+// The server's copy changed and this device has nothing unsaved: take it.
+function adoptServerCopy(data, serverAt) {
+    STATE.groups = migrateGroups(data.groups);
     STATE.archived = data.archived || [];
     STATE.history = data.history || [];
+    STATE.progressCleared = (data.progressCleared && typeof data.progressCleared === 'object') ? data.progressCleared : {};
 
-    // Clear old progress and restore from server
     Object.keys(localStorage).forEach(key => {
         if (key.startsWith('workoutProgress_')) localStorage.removeItem(key);
     });
@@ -3389,41 +3447,141 @@ function applySyncData(data, force) {
 
     // Adopt the server's clock so the next comparison is against what we just
     // applied, not the local edit that this pull superseded.
-    STATE.updatedAt = serverUpdatedAt || Date.now();
+    STATE.updatedAt = serverAt || Date.now();
+    persistData();
+    SYNC.mainEdited = false;
+    SYNC.serverAt = serverAt;
+    persistSyncState();
+}
 
-    // Update localStorage main data
-    safeSetItem('workoutTimerData', JSON.stringify({
-        groups: STATE.groups,
-        archived: STATE.archived,
-        history: STATE.history,
-        updatedAt: STATE.updatedAt
-    }));
-
-    // A sync landing mid-workout replaces every group object, detaching the
-    // running session from the routine it is recording. Re-point it at the new
-    // object, reconciled against the (possibly reshaped) exercise list. The
-    // live session is the source of position here, not the server's snapshot —
-    // the user should keep their place rather than being yanked to another set.
-    if (STATE.activeWorkout) {
-        const fresh = STATE.groups.find(g => g.id === STATE.activeWorkout.group.id);
-        if (fresh && fresh.exercises.length > 0) {
-            const p = reconcileProgress(fresh, STATE.activeWorkout);
-            STATE.activeWorkout.group = fresh;
-            STATE.activeWorkout.exIndex = p.exIndex;
-            STATE.activeWorkout.setIndex = p.setIndex;
-            STATE.activeWorkout.completedSets = p.completedSets;
-            STATE.activeWorkout.completedRests = p.completedRests;
-            STATE.activeWorkout.completedSetDurations = p.completedSetDurations;
-            STATE.activeWorkout.completedRestDurations = p.completedRestDurations;
-            updateWorkoutUI();
-        } else {
-            // The routine was deleted on another device — end the session
-            clearInterval(workoutTimerInterval);
-            STATE.activeWorkout = null;
-            switchView('home');
-        }
+// Both sides changed since they last agreed. Routines, archive and history
+// have no per-item clocks, so that part goes to whichever side was edited —
+// this device if it edited them, otherwise the server. Workout progress is
+// stamped per routine, so each routine keeps its newest snapshot or clear.
+function mergeServerCopy(data, serverAt) {
+    // A device's first run of this build has no record of its own edits —
+    // fall back to the old rule, newer updatedAt wins
+    const keepLocalMain = SYNC.known ? SYNC.mainEdited : STATE.updatedAt > serverAt;
+    if (!keepLocalMain) {
+        STATE.groups = migrateGroups(data.groups);
+        STATE.archived = data.archived || [];
+        STATE.history = data.history || [];
     }
 
+    const serverProgress = data.progress || {};
+    const serverCleared = (data.progressCleared && typeof data.progressCleared === 'object') ? data.progressCleared : {};
+    const ids = new Set([
+        ...Object.keys(serverProgress),
+        ...Object.keys(serverCleared),
+        ...Object.keys(STATE.progressCleared),
+        ...Object.keys(localStorage).filter(k => k.startsWith('workoutProgress_')).map(k => k.slice('workoutProgress_'.length))
+    ]);
+    ids.forEach(id => {
+        const local = loadWorkoutProgress(id);
+        const remote = serverProgress[id] || null;
+        const lt = local ? (local.timestamp || 0) : -1;
+        const rt = remote ? (remote.timestamp || 0) : -1;
+        const snap = lt >= rt ? local : remote;
+        const snapTs = Math.max(lt, rt);
+        const clearTs = Math.max(STATE.progressCleared[id] || 0, serverCleared[id] || 0);
+        if (snap && snapTs > clearTs) {
+            if (snap === remote) safeSetItem('workoutProgress_' + id, JSON.stringify(remote));
+        } else if (local) {
+            localStorage.removeItem('workoutProgress_' + id);
+        }
+        if (clearTs > 0) STATE.progressCleared[id] = clearTs;
+    });
+
+    // The merged copy is new to both sides: give it a clock neither has seen,
+    // and remember the server's as the base the upload replaces
+    STATE.updatedAt = Math.max(Date.now(), serverAt + 1);
+    persistData();
+    SYNC.serverAt = serverAt;
+    persistSyncState();
+    debouncedSyncSave();
+}
+
+// An open workout after the data underneath it changed. A sync replaces every
+// group object, so re-point it at the new one. If the other device logged sets
+// after this one last did, pick up from there (that's switching devices
+// mid-workout); otherwise this device's live position stands.
+function followActiveWorkout() {
+    const aw = STATE.activeWorkout;
+    if (!aw) return;
+    const fresh = STATE.groups.find(g => g.id === aw.group.id);
+    const endHere = () => {
+        clearInterval(workoutTimerInterval);
+        STATE.activeWorkout = null;
+        switchView('home');
+    };
+    if (!fresh || fresh.exercises.length === 0) return endHere(); // routine deleted elsewhere
+
+    const snap = loadWorkoutProgress(fresh.id);
+    if (snap && (snap.timestamp || 0) > (aw.savedAt || 0)) {
+        const p = reconcileProgress(fresh, snap);
+        Object.assign(aw, {
+            group: fresh,
+            exIndex: p.exIndex,
+            setIndex: p.setIndex,
+            completedSets: p.completedSets,
+            completedRests: p.completedRests,
+            completedSetDurations: p.completedSetDurations,
+            completedRestDurations: p.completedRestDurations,
+            startedAt: snap.startedAt || aw.startedAt,
+            sessionId: snap.sessionId || aw.sessionId,
+            baselineSets: snap.baselineSets ?? aw.baselineSets,
+            // A set or rest timing here was overtaken by the other device
+            state: 'IDLE',
+            setStartTime: null,
+            restEndTime: null,
+            savedAt: snap.timestamp || 0
+        });
+        activeTimerDisplay.textContent = '00:00';
+    } else if (!snap && (STATE.progressCleared[fresh.id] || 0) > Math.max(aw.savedAt || 0, aw.openedAt || 0)) {
+        return endHere(); // reset on the other device after this one opened it
+    } else {
+        const p = reconcileProgress(fresh, aw);
+        aw.group = fresh;
+        aw.exIndex = p.exIndex;
+        aw.setIndex = p.setIndex;
+        aw.completedSets = p.completedSets;
+        aw.completedRests = p.completedRests;
+        aw.completedSetDurations = p.completedSetDurations;
+        aw.completedRestDurations = p.completedRestDurations;
+    }
+    updateWorkoutUI();
+}
+
+// `force` = the user explicitly asked for the server's copy (signing in).
+function applySyncData(data, force) {
+    if (!data) return;
+    const serverAt = typeof data.updatedAt === 'number' ? data.updatedAt : 0;
+
+    // Our own upload coming back — a sendBeacon flush gets no response to
+    // confirm it, so this is where it's found to have landed
+    if (!force && serverAt && serverAt === STATE.updatedAt) {
+        markSynced(serverAt);
+        return;
+    }
+
+    // Only overwrite if server actually has data; don't nuke local data with empty server state
+    const hasServerData = (data.groups && data.groups.length > 0) ||
+                          (data.archived && data.archived.length > 0) ||
+                          (data.history && data.history.length > 0);
+    const hasLocalData = STATE.groups.length > 0 || STATE.archived.length > 0 || STATE.history.length > 0;
+    if (!hasServerData && hasLocalData) {
+        SYNC.serverAt = serverAt;
+        persistSyncState();
+        debouncedSyncSave();
+        return;
+    }
+
+    if (force || !hasUnsyncedLocal()) {
+        adoptServerCopy(data, serverAt);
+    } else {
+        mergeServerCopy(data, serverAt);
+    }
+    followActiveWorkout();
     renderHome();
 }
 
@@ -3435,6 +3593,7 @@ async function syncSave() {
     SYNC._dirty = false;
     SYNC._inFlight = true;
     try {
+        const sentAt = STATE.updatedAt;
         const body = JSON.stringify(buildSyncPayload());
         // api.php rejects anything over 1 MB. Sessions sync separately so this
         // payload shouldn't grow, but a silent 413 would stop sync forever with
@@ -3445,13 +3604,23 @@ async function syncSave() {
             console.warn('Sync payload over the server limit:', body.length, 'bytes');
             return;
         }
-        const resp = await fetch('api.php?action=save', {
+        // `base` lets the server refuse an upload built from a copy it has
+        // since moved past — the stale-device-overwrites-newer-one case
+        const base = SYNC.serverAt !== null ? '&base=' + SYNC.serverAt : '';
+        const resp = await fetch('api.php?action=save' + base, {
             method: 'POST',
             headers: getSyncHeaders(),
             body: body,
             credentials: 'same-origin'
         });
-        if (!resp.ok) {
+        if (resp.status === 409) {
+            // Another device saved first. Merge its copy in; that queues a
+            // fresh upload against the new base.
+            const result = await resp.json().catch(() => ({}));
+            if (result.data) applySyncData(result.data, false);
+            else SYNC._dirty = true;
+            clearSyncProblem();
+        } else if (!resp.ok) {
             SYNC._dirty = true; // server rejected — keep trying on next change/flush
             const err = await resp.json().catch(() => ({}));
             if (resp.status === 413) {
@@ -3459,6 +3628,7 @@ async function syncSave() {
             }
             console.warn('Sync save failed:', err.error || resp.status);
         } else {
+            markSynced(sentAt);
             clearSyncProblem();
         }
     } catch (e) {
@@ -3482,26 +3652,67 @@ function debouncedSyncSave() {
 }
 
 // `force` pulls the server's copy even when local looks newer — only for an
-// explicit "Link This Device", where adopting the account is the whole point.
-async function syncLoad(force) {
+// explicit sign-in, where adopting the account is the whole point. `quiet`
+// skips the spinning indicator, for the background poll.
+async function syncLoad(force, quiet) {
     if (!SYNC.enabled) return;
-    setSyncingState(true);
+    if (!quiet) setSyncingState(true);
+    const baseAtStart = SYNC.serverAt;
     try {
-        const resp = await fetch('api.php?action=load', {
+        const since = (!force && SYNC.serverAt !== null) ? '&since=' + SYNC.serverAt : '';
+        const resp = await fetch('api.php?action=load' + since, {
             headers: getSyncHeaders(),
             credentials: 'same-origin'
         });
         if (!resp.ok) return;
         const result = await resp.json();
+        // A save landed while this was in flight: the response describes the
+        // server before it, and applying it would roll that save back
+        if (SYNC.serverAt !== baseAtStart) return;
+        if (result.unchanged) {
+            // Nothing new there — push anything here it hasn't got yet
+            if (hasUnsyncedLocal() && !SYNC._saveTimeout && !SYNC._inFlight) debouncedSyncSave();
+            return;
+        }
         if (result.data) {
             applySyncData(result.data, force);
+        } else {
+            // A brand-new account: nothing stored yet
+            SYNC.serverAt = 0;
+            persistSyncState();
+            if (STATE.groups.length || STATE.archived.length || STATE.history.length) debouncedSyncSave();
         }
     } catch (e) {
         console.warn('Sync load network error:', e.message);
     } finally {
-        setSyncingState(false);
+        if (!quiet) setSyncingState(false);
     }
 }
+
+// Background check for the other device's changes. Without it an app left
+// open (a phone in a pocket, a PC tab) never sees them, and its next save
+// would upload its stale copy over them.
+async function syncPull() {
+    if (!SYNC.enabled || SYNC._pulling || document.visibilityState !== 'visible') return;
+    // An upload in progress goes first; if it's stale the server says so and
+    // the 409 path merges
+    if (SYNC._saveTimeout || SYNC._inFlight) return;
+    SYNC._pulling = true;
+    try {
+        await syncLoad(false, true);
+        await syncSessions();
+    } finally {
+        SYNC._pulling = false;
+    }
+}
+
+setInterval(syncPull, SYNC_POLL_MS);
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncPull();
+});
+window.addEventListener('online', syncPull);
+// Restored from the back/forward cache: no load event, no visibility change
+window.addEventListener('pageshow', (e) => { if (e.persisted) syncPull(); });
 
 function extractTokenFromUrl() {
     const params = new URLSearchParams(window.location.search);
@@ -3516,9 +3727,10 @@ async function checkSyncAuth() {
         const cleanUrl = window.location.origin + window.location.pathname + window.location.hash;
         window.history.replaceState({}, '', cleanUrl);
 
-        // Show modal with token pre-filled for PIN entry
+        // Old device link: show the token + PIN form it still needs
         openModal(syncModal);
         document.getElementById('sync-token-input').value = urlToken;
+        document.getElementById('sync-legacy').classList.remove('hidden');
         updateSyncUI();
         return;
     }
@@ -3541,6 +3753,7 @@ async function checkSyncAuth() {
             SYNC.name = result.name;
             SYNC.enabled = true;
             saveSyncToken(result.token, result.name);
+            setSyncCode(result.code);
             updateSyncUI();
             // Load data from server on startup
             await syncLoad();
@@ -3556,6 +3769,7 @@ async function checkSyncAuth() {
         if (storedToken && storedName) {
             SYNC.token = storedToken;
             SYNC.name = storedName;
+            SYNC.code = localStorage.getItem('syncCode');
             // Don't enable sync (server is down), but at least show the indicator
         }
     }
@@ -3576,30 +3790,71 @@ syncModal.addEventListener('click', (e) => {
     if (e.target === syncModal) closeModal(syncModal);
 });
 
-// Register
+// Shared by sign-in and register: adopt the account the server just returned
+function adoptSyncAccount(result) {
+    SYNC.token = result.token;
+    SYNC.name = result.name;
+    SYNC.enabled = true;
+    saveSyncToken(result.token, result.name);
+    setSyncCode(result.code);
+    resetSessionSyncCursor();
+    // A different account's server copy: nothing about the old base applies
+    SYNC.serverAt = null;
+    persistSyncState();
+    updateSyncUI();
+}
+
+// Typing "abcdefghk" shows "abc-def-ghk". Only letters survive, lowercased.
+const syncCodeInput = document.getElementById('sync-code-input');
+syncCodeInput.addEventListener('input', () => {
+    const letters = syncCodeInput.value.toLowerCase().replace(/[^a-z]/g, '').slice(0, 9);
+    syncCodeInput.value = letters.replace(/(.{3})(?=.)/g, '$1-');
+});
+syncCodeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') document.getElementById('sync-code-login-btn').click();
+});
+
+// Sign in with an access code
+document.getElementById('sync-code-login-btn').addEventListener('click', async () => {
+    const code = syncCodeInput.value.trim();
+    if (code.replace(/[^a-z]/gi, '').length !== 9) {
+        return showSyncError('Codes are 9 letters, like abc-def-ghk');
+    }
+    try {
+        const resp = await fetch('api.php?action=code-login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code }),
+            credentials: 'same-origin'
+        });
+        const result = await resp.json();
+        if (!resp.ok) return showSyncError(result.error || 'Sign-in failed');
+
+        adoptSyncAccount(result);
+        syncCodeInput.value = '';
+        // Load data from server (replaces local) — explicit, so force the pull
+        await syncLoad(true);
+        // Sessions merge rather than being replaced: they're permanent records,
+        // so signing in absorbs both sides instead of discarding one
+        await syncSessions();
+    } catch (e) {
+        showSyncError('Network error — check your connection');
+    }
+});
+
+// Register — nothing to fill in; the access code is the whole account
 document.getElementById('sync-register-btn').addEventListener('click', async () => {
-    const name = document.getElementById('sync-name').value.trim();
-    const pin = document.getElementById('sync-pin').value;
-
-    if (!name) return showSyncError('Name is required');
-    if (pin.length < 4) return showSyncError('PIN must be at least 4 characters');
-
     try {
         const resp = await fetch('api.php?action=register', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name, pin }),
+            body: JSON.stringify({}),
             credentials: 'same-origin'
         });
         const result = await resp.json();
         if (!resp.ok) return showSyncError(result.error || 'Registration failed');
 
-        SYNC.token = result.token;
-        SYNC.name = result.name;
-        SYNC.enabled = true;
-        saveSyncToken(result.token, result.name);
-        resetSessionSyncCursor();
-        updateSyncUI();
+        adoptSyncAccount(result);
 
         // Upload current local data to server
         await syncSave();
@@ -3636,12 +3891,8 @@ document.getElementById('sync-login-btn').addEventListener('click', async () => 
         const result = await resp.json();
         if (!resp.ok) return showSyncError(result.error || 'Login failed');
 
-        SYNC.token = tokenInput;
-        SYNC.name = result.name;
-        SYNC.enabled = true;
-        saveSyncToken(tokenInput, result.name);
-        resetSessionSyncCursor();
-        updateSyncUI();
+        adoptSyncAccount({ token: tokenInput, name: result.name, code: result.code });
+        document.getElementById('sync-legacy').classList.add('hidden');
 
         // Load data from server (replaces local) — explicit, so force the pull
         await syncLoad(true);
@@ -3653,16 +3904,34 @@ document.getElementById('sync-login-btn').addEventListener('click', async () => 
     }
 });
 
-// Copy device link
-document.getElementById('sync-copy-link').addEventListener('click', () => {
-    if (!SYNC.token) return;
-    const link = window.location.origin + window.location.pathname + '?u=' + SYNC.token;
-    navigator.clipboard.writeText(link).then(() => {
-        const btn = document.getElementById('sync-copy-link');
-        const orig = btn.textContent;
-        btn.textContent = 'Copied!';
-        setTimeout(() => btn.textContent = orig, 2000);
-    });
+// Copy access code. The clipboard API needs HTTPS; elsewhere the code is
+// user-select: all, so a tap selects it for a manual copy.
+document.getElementById('sync-copy-code').addEventListener('click', () => {
+    if (!SYNC.code) return;
+    const btn = document.getElementById('sync-copy-code');
+    const done = (label) => {
+        btn.textContent = label;
+        setTimeout(() => btn.textContent = 'Copy', 2000);
+    };
+    if (!navigator.clipboard) return done('Select it');
+    navigator.clipboard.writeText(SYNC.code).then(() => done('Copied!'), () => done('Select it'));
+});
+
+// Replace the access code — the old one stops working everywhere
+document.getElementById('sync-new-code').addEventListener('click', async () => {
+    if (!confirm('Make a new access code? The old one will stop working. Devices already signed in stay signed in.')) return;
+    try {
+        const resp = await fetch('api.php?action=newcode', {
+            method: 'POST',
+            headers: getSyncHeaders(),
+            credentials: 'same-origin'
+        });
+        const result = await resp.json();
+        if (!resp.ok) return showSyncError(result.error || 'Could not make a new code');
+        setSyncCode(result.code);
+    } catch (e) {
+        showSyncError('Network error — check your connection');
+    }
 });
 
 // Sync now
@@ -3686,6 +3955,7 @@ document.getElementById('sync-logout-btn').addEventListener('click', async () =>
     } catch (e) {}
     SYNC.token = null;
     SYNC.name = null;
+    SYNC.code = null;
     SYNC.enabled = false;
     clearSyncToken();
     resetSessionSyncCursor(); // next login re-pulls from scratch and merges

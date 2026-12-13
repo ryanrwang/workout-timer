@@ -4,6 +4,9 @@ data/users/*.json
 # Rate-limit counters (runtime state, regenerated as needed)
 data/ratelimit.json
 
+# Access code -> account index (runtime state, holds every account's code)
+data/codes.json
+
 # Environment files
 .env
 .env.*
